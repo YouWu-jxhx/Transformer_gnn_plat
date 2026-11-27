@@ -21,6 +21,21 @@ EVENT_KINDS = (
     "load_restore",
     "shunt_switch",
 )
+SOURCE_KINDS = (
+    "unknown",
+    "AFTER_INITIAL",
+    "OL",
+    "OFGS",
+    "ULGT",
+    "XL",
+    "UFLS",
+    "UVLS",
+    "VC",
+    "SH",
+    "OPF",
+    "ISLAND_DEENERGIZED",
+)
+PARAMETERS = ("load_before_mw", "load_after_mw", "load_mw", "generation", "local_depth")
 ALIASES = {"line_trip": "branch_trip", "gen_trip": "generator_trip"}
 
 
@@ -65,6 +80,10 @@ class EventBatch:
     sample_index: Tensor
     node_events: Tensor
     branch_events: Tensor
+    source_kind: Tensor
+    parameters: Tensor
+    parameter_mask: Tensor
+    axis: Tensor
     records: tuple[tuple[EventRecord, ...], ...]
 
     def to(self, device):
@@ -77,6 +96,7 @@ class EventBatch:
 def index_history_events(histories) -> EventBatch:
     types, devices, times, offsets, frames, samples = [], [], [], [], [], []
     node_events, branch_events, records = [], [], []
+    sources, numeric, masks, axes = [], [], [], []
     node_offset = branch_offset = 0
     for sample, history in enumerate(histories):
         frame_times = history.order.input_times
@@ -100,6 +120,11 @@ def index_history_events(histories) -> EventBatch:
             name = ALIASES.get(event.kind, event.kind)
             types.append(EVENT_KINDS.index(name) if name in EVENT_KINDS else 0)
             devices.append(DEVICE_KINDS.index(device.kind))
+            source = (event.source_kind or "").upper()
+            sources.append(SOURCE_KINDS.index(source) if source in SOURCE_KINDS else 0)
+            numeric.append([event.parameters.get(key, 0.0) for key in PARAMETERS])
+            masks.append([key in event.parameters for key in PARAMETERS])
+            axes.append(int(history.order.time_axis == "journal_step"))
             times.append(event.time_s)
             offsets.append(event.time_s - cutoff)
             frames.append(bisect_left(frame_times, event.time_s))
@@ -118,5 +143,9 @@ def index_history_events(histories) -> EventBatch:
         torch.tensor(samples, dtype=torch.long),
         torch.tensor(node_events, dtype=torch.long).reshape(-1, 2).T.contiguous(),
         torch.tensor(branch_events, dtype=torch.long).reshape(-1, 2).T.contiguous(),
+        torch.tensor(sources, dtype=torch.long),
+        torch.tensor(numeric, dtype=torch.float64).reshape(-1, len(PARAMETERS)),
+        torch.tensor(masks, dtype=torch.bool).reshape(-1, len(PARAMETERS)),
+        torch.tensor(axes, dtype=torch.long),
         tuple(records),
     )

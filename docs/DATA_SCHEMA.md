@@ -11,3 +11,9 @@ OperatingCondition 只存外生输入。GridSnapshot 单独保存解、净注入
 原有字段和数据集 Schema 1 继续读取。新增可选 `InitialFault`、`SimulationProvenance`、快照的本地观测范围、负荷与阶段字段、轨迹终态及 `time_axis`。旧记录默认使用秒，无独立终态和仿真元数据。AC-CFM 导入记录明确使用 `journal_step`。存量文件无须重写。详细字段语义见 [AC-CFM 接入](AC_CFM_ADAPTER.md)。
 
 异构图提供 Bus、Branch、Transformer、Generator、Load、Shunt 各类节点。机组限值与调度、负荷以及在役状态来自截止前信息。设备可选附加测量及缺失掩码，按变量、单位、时刻和来源选择。在线关系排除停运支路和设备。支路实体仍保有原始顺序索引。
+
+## 配对、时标和覆盖率
+
+`GridSnapshot.voltage_setpoints` 保存从已知设备输入取得的 VG，单位为 p.u.。没有该值时保留缺失。`Sample.power_flow_input` 标识派生任务视图的求解前坐标。`label_protocols` 用于预计算监督，包含来源、协议、分母、分布、条件后果和可选窗口。
+
+兼容字段 `EventRecord.time_s` 和 `GridSnapshot.time_s` 在轨迹内记录由 `Trajectory.time_axis` 确定的坐标。使用 `journal_step` 时必须是非负整数，导出到 `journal_step` 而非秒字段。设备覆盖率按在役库存为分母。额定负载率还要求设备有额定容量。未观测、停运和缺席分别计数。

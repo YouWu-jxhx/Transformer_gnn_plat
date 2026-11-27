@@ -47,4 +47,4 @@ $datasetVersion = .\scripts\power-ml.ps1 -m gridml ingest --workspace $gridmlWor
 
 在原有六个任务基础上新增 `edge_gnn`、`event_temporal` 和 `hetero`。可直接使用 `configs/power-flow-edge-gnn.yaml`、`configs/cascade-event-temporal.yaml`、`configs/power-flow-hetero.yaml` 训练。可微 AC 残差和内部表征分析有独立的 `configs/power-flow-physics.yaml` 和 `configs/transformer-power-flow-probes.yaml`。
 
-AC-CFM 原始场景通过 `ingest --adapter ac-cfm --frequency 60` 导入。使用 `configs/cascade-accfm.yaml` 时，事件位置来自上游日志。详见 [AC-CFM 接入](docs/AC_CFM_ADAPTER.md)、[改动与兼容性](docs/RESEARCH_UPDATE.md) 和 [验证报告](docs/RESEARCH_VERIFICATION.md)。
+AC-CFM 原始场景通过 `ingest --adapter ac-cfm --frequency 60` 导入。`configs/power-flow-accfm.yaml` 使用配对收敛潮流，`configs/cascade-accfm-sliding.yaml` 在 Episode 划分后构造日志步窗口。详见 [AC-CFM 接入](docs/AC_CFM_ADAPTER.md)、[任务支持范围](docs/TASK_API.md) 和 [本轮验收报告](docs/RELIABILITY_VERIFICATION.md)。

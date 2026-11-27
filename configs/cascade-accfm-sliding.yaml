@@ -1,0 +1,13 @@
+task: cascade
+model: event_temporal
+strategy: initial_fault
+temporal_axis: journal_step
+history: 8
+horizon: 12
+window_stride: 8
+partial_targets: true
+quality_policy: exclude
+require_recorded_states: true
+epochs: 6
+batch_size: 4
+description: AC-CFM sliding windows with censored tails and held-out initial faults

@@ -153,6 +153,7 @@ def export_outputs(
                         valid = bool(truth.mask[offset, i])
                         value = float(values[offset, i]) if valid or eligible else None
                         vector.append(value)
+                        coord = order.output_times[i] if order.output_times else None
                         rows.append(
                             {
                                 "sample_id": order.sample_id,
@@ -160,12 +161,24 @@ def export_outputs(
                                 "entity_id": entity_id,
                                 "field": field,
                                 "channel": label,
-                                "time_s": order.output_times[i]
-                                if order.output_times and order.time_axis == "seconds"
+                                "time_s": coord
+                                if order.time_axis == "seconds"
                                 else None,
                                 **(
-                                    {"journal_step": int(order.output_times[i])}
-                                    if order.output_times
+                                    {
+                                        "episode_id": order.episode_id,
+                                        "window_id": order.window_id,
+                                        "window_start": order.window_start,
+                                        "input_start": order.input_times[0],
+                                        "input_end": order.input_times[-1],
+                                        "time_axis": order.time_axis,
+                                    }
+                                    if order.window_id is not None
+                                    else {}
+                                ),
+                                **(
+                                    {"journal_step": int(coord)}
+                                    if coord is not None
                                     and order.time_axis == "journal_step"
                                     else {}
                                 ),

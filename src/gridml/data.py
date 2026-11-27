@@ -25,10 +25,11 @@ def canonical_bytes(value: Any) -> bytes:
 
 
 def write_json(path: Path, value: Any) -> None:
+    encoded = canonical_bytes(value) + b"\n"
     path.parent.mkdir(parents=True, exist_ok=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         temporary = Path(stream.name)
-        stream.write(canonical_bytes(value) + b"\n")
+        stream.write(encoded)
     try:
         temporary.replace(path)
     finally:
@@ -44,9 +45,13 @@ def _digest(value) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def quality(samples: Sequence[Sample], *, history=2, horizon=2) -> dict:
+def quality(
+    samples: Sequence[Sample], *, history=2, horizon=2, minimum_coverage=0.0
+) -> dict:
     return {
-        **audit_samples(samples, history=history, horizon=horizon),
+        **audit_samples(
+            samples, history=history, horizon=horizon, minimum_coverage=minimum_coverage
+        ),
         "sample_count": len(samples),
         "case_count": len({s.case.id for s in samples}),
         "episode_count": len({s.trajectory.id for s in samples if s.trajectory}),
@@ -132,7 +137,12 @@ class DatasetStore:
         payload = json.loads(
             (self.root / f"{version}.json").read_text(encoding="utf-8")
         )
-        if _digest(payload) != version or payload["schema_version"] != SCHEMA_VERSION:
+        if (
+            not isinstance(payload, dict)
+            or payload.get("schema_version") != SCHEMA_VERSION
+            or not isinstance(payload.get("samples"), list)
+            or _digest(payload) != version
+        ):
             raise ValueError("dataset fingerprint or schema mismatch")
         return payload
 

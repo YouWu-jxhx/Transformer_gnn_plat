@@ -1,5 +1,7 @@
 # GridML 0.1.0 验收报告
 
+本文是对应版本的历史记录。当前实现和实验见 [科研可靠性验收](RELIABILITY_VERIFICATION.md)。
+
 验收日期为 2026-11-27，使用用户指定的 Conda `power-ml`。解释器为 CPython 3.11.18，PyTorch 为 2.14.1+cu126，PyG 为 2.8.1，CUDA 为 12.6，GPU 为 RTX 4060 Laptop。项目本地补充依赖通过 `uv.lock` 校验。初次检查时仓库为空，已初始化 Git。实验包含源码和数据的 SHA-256，Git Commit 在创建首个提交前为空。
 
 ## 已实现并实际验证

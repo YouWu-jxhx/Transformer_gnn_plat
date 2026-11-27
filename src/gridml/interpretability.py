@@ -64,6 +64,7 @@ class ActivationRow:
     coordinate: float | None
     time_axis: str
     device_id: str | None = None
+    window_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +132,7 @@ class ActivationRecorder:
                             event.time_s,
                             entry.time_axis,
                             event.device_id,
+                            entry.window_id,
                         )
                         for entry, events in zip(
                             order, event_batch.records, strict=True
@@ -231,7 +233,13 @@ def activation_rows(order, level, frame=None):
             raise ValueError("activation call exceeded the declared history")
         coordinate = entry.input_times[frame] if frame is not None else None
         rows.extend(
-            ActivationRow(entry.sample_id, key, coordinate, entry.time_axis)
+            ActivationRow(
+                entry.sample_id,
+                key,
+                coordinate,
+                entry.time_axis,
+                window_id=entry.window_id,
+            )
             for key in ids
         )
     return tuple(rows)
@@ -284,6 +292,8 @@ def load_activations(path: Path) -> list[Activation]:
                     tuple(value["input_times"]),
                     tuple(value["output_times"]),
                     value.get("time_axis", "seconds"),
+                    value.get("episode_id"),
+                    value.get("window_start"),
                 )
                 for value in item["order"]
             )

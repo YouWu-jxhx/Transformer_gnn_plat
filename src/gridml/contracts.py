@@ -27,8 +27,18 @@ class EntityOrder:
     node_ids: tuple[str, ...]
     edge_ids: tuple[str, ...]
     input_times: tuple[float, ...] = ()
-    output_times: tuple[float, ...] = ()
+    output_times: tuple[float | None, ...] = ()
     time_axis: str = "seconds"
+    episode_id: str | None = None
+    window_start: int | None = None
+
+    @property
+    def window_id(self):
+        return (
+            None
+            if self.window_start is None
+            else f"{self.sample_id}@{self.window_start}"
+        )
 
 
 @dataclass(frozen=True)

@@ -174,6 +174,7 @@ class GridSnapshot(Record):
     local_depth: int | None = Field(default=None, ge=0)
     graph_parent: str | None = None
     observed_devices: tuple[str, ...] | None = None
+    voltage_setpoints: dict[str, float] = Field(default_factory=dict)
 
 
 class Measurement(Record):
@@ -244,6 +245,15 @@ class Trajectory(Record):
         times = [frame.time_s for frame in self.frames]
         if any(first >= second for first, second in zip(times, times[1:])):
             raise ValueError("snapshot times must be strictly increasing")
+        if self.time_axis == "journal_step" and any(
+            point < 0 or point != int(point)
+            for point in (
+                *times,
+                *(event.time_s for event in self.events),
+                *((self.terminal.time_s,) if self.terminal else ()),
+            )
+        ):
+            raise ValueError("journal positions must be nonnegative integers")
         sorted_events = sorted(self.events, key=lambda event: event.time_s)
         if list(self.events) != sorted_events or len(
             {e.id for e in self.events}
@@ -251,6 +261,24 @@ class Trajectory(Record):
             raise ValueError("events must be ordered and have unique IDs")
         if any(not times[0] <= event.time_s <= times[-1] for event in self.events):
             raise ValueError("event outside its trajectory")
+        return self
+
+
+class LabelProtocol(Record):
+    source: NonEmptyStr
+    protocol: NonEmptyStr
+    denominator: int | None = Field(default=None, gt=0)
+    distribution: str | None = None
+    consequence: str | None = None
+    time_axis: Literal["seconds", "journal_step"] | None = None
+    window: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_window(self) -> Self:
+        if (self.time_axis is None) != (self.window is None):
+            raise ValueError("label window and time axis must be provided together")
+        if self.time_axis == "journal_step" and not self.window.is_integer():
+            raise ValueError("precomputed journal-step window must be integral")
         return self
 
 
@@ -266,6 +294,8 @@ class Sample(Record):
     simulation: SimulationProvenance | None = None
     groups: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, dict[str, float | None]] = Field(default_factory=dict)
+    label_protocols: dict[str, LabelProtocol] = Field(default_factory=dict)
+    power_flow_input: float | None = None
 
     @model_validator(mode="after")
     def check_references(self) -> Self:
@@ -299,6 +329,7 @@ class Sample(Record):
                     (frame.branches, branches),
                     (frame.generators, generators),
                     (frame.loads, loads),
+                    (frame.voltage_setpoints, buses),
                     (frame.states, devices),
                     (frame.observed_devices or (), devices),
                 ]

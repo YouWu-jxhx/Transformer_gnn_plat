@@ -196,7 +196,7 @@ class Observations:
                     if inactive(row[column]):
                         self.mark_off(device.id)
         loads, buses, generators, branches = {}, {}, {}, {}
-        net = {}
+        net, vg = {}, {}
         for bus, row in matched.get("bus", ()):
             loads[self.load[bus.id]] = Power(
                 p_mw=numeric(row[2]), q_mvar=numeric(row[3])
@@ -206,6 +206,8 @@ class Observations:
             pg, qg = numeric(row[1]), numeric(row[2])
             generators[gen.id] = Power(p_mw=pg, q_mvar=qg)
             if gen.bus in net and row[7] > 0:
+                if np.isfinite(row[5]) and row[5] > 0:
+                    vg.setdefault(gen.bus, set()).add(float(row[5]))
                 net[gen.bus] = [
                     a + b if a is not None and b is not None else None
                     for a, b in zip(net[gen.bus], (pg, qg), strict=True)
@@ -252,4 +254,9 @@ class Observations:
             branches=branches,
             generators=generators,
             loads=loads,
+            voltage_setpoints={
+                bus: next(iter(values))
+                for bus, values in vg.items()
+                if len(values) == 1
+            },
         )

@@ -11,6 +11,7 @@ from . import metrics
 from .contracts import FieldSpec, Target
 from .domain import Sample, device_state
 from .physics_loss import PhysicsLossConfig, batch_residual_terms
+from .task_inputs import event_quality, fault_input_view, power_flow_view
 
 Mode = Literal["regression", "binary", "soft_probability", "sequence", "ranking"]
 
@@ -179,10 +180,20 @@ def labels_for(
     horizon: int = 2,
     fault_window_seconds: float | None = None,
     allow_unlabeled: bool = False,
+    fault_window_steps: int | None = None,
+    window_start: int = 0,
+    partial: bool = False,
+    allow_unverified_events: bool = False,
 ) -> dict[str, Target]:
     if name == "power_flow":
+        sample = power_flow_view(sample)
         if allow_unlabeled and (
-            sample.snapshot is None or sample.snapshot.converged is None
+            sample.snapshot is None
+            or sample.snapshot.converged is None
+            or (
+                sample.snapshot.converged is True
+                and sample.snapshot.stage not in {None, "ac_pf", "verification_pf"}
+            )
         ):
             return {
                 "voltage": make_target([(None, None)] * len(sample.case.buses), 2),
@@ -190,49 +201,121 @@ def labels_for(
                 "loading": make_target([(None,)] * len(sample.case.branches), 1),
             }
         return _power_flow_labels(sample)
+    quality = event_quality(sample) if name in {"cascade", "fault_prediction"} else ()
+    if quality and not allow_unverified_events:
+        raise ValueError("unverified event labels: " + ", ".join(quality))
     if name == "cascade":
+        cutoff = window_start + history - 1
         if (
             not sample.trajectory
-            or len(sample.trajectory.frames) < history + horizon
+            or window_start < 0
             or history < 1
             or horizon < 1
+            or len(sample.trajectory.frames) <= cutoff + (1 if partial else horizon)
         ):
             raise ValueError("cascade needs complete history and follow-up")
-        frames = sample.trajectory.frames
-        boundaries = [frame.time_s for frame in frames[history - 1 : history + horizon]]
+        frames = sample.trajectory.frames[cutoff : cutoff + horizon + 1]
+        trips = {}
+        for event in sample.trajectory.events:
+            if event.kind in {"branch_trip", "line_trip"}:
+                trips.setdefault(event.device_id, []).append(event.time_s)
         rows = []
-        eligible = sample.condition.states | frames[history - 1].states
-        trip_kind = {"branch_trip", "line_trip"}
         for branch in sample.case.branches:
-            if not device_state(branch, eligible).in_service:
-                rows.append([None] * horizon)
-                continue
-            trips = [
-                e.time_s
-                for e in sample.trajectory.events
-                if e.device_id == branch.id and e.kind in trip_kind
-            ]
-            rows.append(
-                [
-                    float(any(left < event <= right for event in trips))
-                    for left, right in zip(boundaries, boundaries[1:])
-                ]
-            )
+            row = []
+            eligible = device_state(
+                branch, sample.condition.states | frames[0].states
+            ).in_service
+            for left, right in zip(frames, frames[1:]):
+                online = (
+                    eligible
+                    and device_state(
+                        branch, sample.condition.states | left.states
+                    ).in_service
+                )
+                hit = any(
+                    left.time_s < event <= right.time_s
+                    for event in trips.get(branch.id, ())
+                )
+                row.append(float(hit) if online and (hit or not quality) else None)
+            rows.append(row + [None] * (horizon - len(row)))
         return {"events": make_target(rows, horizon)}
     task_for(name, horizon)
     source = sample.labels.get(name)
+    fixture = sample.origin.source.startswith("gridml:synthetic-offline-fixture:")
+    if source is not None and not fixture:
+        protocol = sample.label_protocols.get(name)
+        if name == "fault_identification" and (
+            protocol is None
+            or any(
+                measurement.source == protocol.source
+                for measurement in sample.measurements.records
+            )
+        ):
+            raise ValueError(
+                "fault identification labels need an independent reference protocol"
+            )
+        if name == "susceptibility" and (
+            not protocol or not protocol.distribution or not protocol.denominator
+        ):
+            raise ValueError(
+                "susceptibility labels need a disturbance distribution and a positive denominator"
+            )
+        if name == "criticality" and (not protocol or not protocol.consequence):
+            raise ValueError(
+                "criticality labels need a conditional consequence and protocol"
+            )
+        if (
+            name == "criticality"
+            and sample.simulation
+            and not sample.simulation.terminal_available
+        ):
+            raise ValueError("conditional terminal consequence is unavailable")
     if (
-        source is None
-        and name == "fault_prediction"
+        name == "fault_prediction"
+        and fault_window_steps is not None
+        and (
+            isinstance(fault_window_steps, bool)
+            or not isinstance(fault_window_steps, int)
+            or fault_window_steps <= 0
+        )
+    ):
+        raise ValueError("fault window steps must be a positive integer")
+    if (
+        name == "fault_prediction"
+        and fault_window_steps is not None
         and fault_window_seconds is not None
     ):
+        raise ValueError("choose one fault time axis")
+    width = fault_window_seconds if fault_window_steps is None else fault_window_steps
+    axis = "seconds" if fault_window_steps is None else "journal_step"
+    if name == "fault_prediction" and source is not None and not fixture:
+        protocol = sample.label_protocols.get(name)
+        if (
+            protocol is None
+            or protocol.time_axis is None
+            or (
+                width is not None
+                and (protocol.time_axis != axis or protocol.window != width)
+            )
+        ):
+            raise ValueError(
+                "precomputed fault labels need a matching window and time-axis protocol"
+            )
+    if (
+        name == "fault_prediction"
+        and sample.trajectory
+        and width is not None
+        and sample.trajectory.time_axis != axis
+    ):
+        raise ValueError("fault window time axis does not match the trajectory")
+    if name == "fault_prediction" and source is None and width is not None:
         start = sample.condition.time_s
-        end = start + fault_window_seconds
+        end = start + width
         trajectory = sample.trajectory
         if (
-            fault_window_seconds <= 0
+            width <= 0
             or trajectory is None
-            or trajectory.time_axis != "seconds"
+            or (axis == "journal_step" and start != int(start))
             or trajectory.frames[0].time_s > start
             or trajectory.frames[-1].time_s < end
         ):
@@ -245,19 +328,29 @@ def labels_for(
             if event.kind in {"branch_trip", "line_trip"}
             and start < event.time_s <= end
         }
-        states = sample.condition.states.copy()
-        for frame in trajectory.frames:
-            if frame.time_s <= start:
-                states.update(frame.states)
+        states = fault_input_view(sample).condition.states
         source = {
             branch.id: float(branch.id in trips)
+            if branch.id in trips or not quality
+            else None
             for branch in sample.case.branches
             if device_state(branch, states).in_service
         }
     if source is None:
         raise ValueError(f"sample {sample.id} has no {name} labels")
+    if quality:
+        source = {key: value if value == 1 else None for key, value in source.items()}
     if set(source) - {branch.id for branch in sample.case.branches}:
         raise ValueError(f"unknown branch in {name} label")
+    values = (value for value in source.values() if value is not None)
+    if name in {"fault_prediction", "fault_identification"} and any(
+        v not in {0, 1} for v in values
+    ):
+        raise ValueError(f"{name} labels must be binary")
+    if name == "susceptibility" and any(not 0 <= v <= 1 for v in values):
+        raise ValueError("susceptibility labels must be probabilities")
+    if name == "criticality" and any(v < 0 for v in values):
+        raise ValueError("criticality labels must be nonnegative")
     return {
         name: make_target(
             [[source.get(branch.id)] for branch in sample.case.branches], 1
@@ -267,7 +360,11 @@ def labels_for(
 
 def _power_flow_labels(sample: Sample) -> dict[str, Target]:
     snapshot = sample.snapshot
-    if snapshot is None or snapshot.converged is not True:
+    if (
+        snapshot is None
+        or snapshot.converged is not True
+        or snapshot.stage not in {None, "ac_pf", "verification_pf"}
+    ):
         raise ValueError("AC PF labels require a converged reference snapshot")
     buses, flows, loads = [], [], []
     states = sample.condition.states | snapshot.states

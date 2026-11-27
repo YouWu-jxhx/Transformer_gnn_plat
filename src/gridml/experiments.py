@@ -19,10 +19,16 @@ import torch
 from scipy.stats import t as student_t
 
 from . import __version__
-from .data import DatasetStore, write_json
-from .experiment_data import ExperimentConfig, experiment_model, prepare
+from .data import DatasetStore, quality, write_json
+from .experiment_data import (
+    ExperimentConfig,
+    checkpoint_config,
+    experiment_model,
+    prepare,
+)
 from .experiment_outputs import export_outputs, physics_summary
 from .probe_pipeline import run_probes
+from .task_inputs import power_flow_view
 from .tasks import task_for
 from .training import TrainingEngine, seed_everything
 
@@ -125,6 +131,14 @@ def run(
     torch.use_deterministic_algorithms(config.deterministic)
     seed_everything(config.seed)
     samples = DatasetStore(workspace).load(version)
+    dataset_quality = quality(
+        samples,
+        history=config.history,
+        horizon=config.horizon,
+        minimum_coverage=config.minimum_window_coverage,
+    )
+    if config.task == "power_flow":
+        samples = tuple(power_flow_view(sample) for sample in samples)
     diagnostics = {}
     split, scaler, train, validation, test = prepare(
         samples, config, diagnostics=diagnostics
@@ -160,10 +174,18 @@ def run(
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)[
                 "context"
             ]
+            if (
+                saved["config"].get("task") == "cascade"
+                and "temporal_features" not in saved["config"]
+            ):
+                raise ValueError(
+                    "legacy cascade checkpoints can infer, but training labels changed; "
+                    "resume this run on its original source revision"
+                )
             upgraded = dict(saved)
-            upgraded["config"] = ExperimentConfig.model_validate(
-                saved["config"]
-            ).model_dump(mode="json", exclude={"epochs"})
+            upgraded["config"] = checkpoint_config(saved["config"]).model_dump(
+                mode="json", exclude={"epochs"}
+            )
             upgraded["source_sha256"] = context["source_sha256"]
             if upgraded != context:
                 raise ValueError(
@@ -202,7 +224,7 @@ def run(
         "loss_components": engine.evaluation_terms,
         "test_metrics": metrics,
         "split_diagnostics": diagnostics,
-        "data_quality": DatasetStore(workspace).manifest(version)["quality"],
+        "data_quality": dataset_quality,
         "checkpoint": {"best": "best.pt", "last": "last.pt"},
         "probe_requested": probe,
         "elapsed_s": time.perf_counter() - started,

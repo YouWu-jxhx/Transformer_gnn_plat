@@ -23,13 +23,16 @@ def _parser():
     ingest.add_argument(
         "--adapter", choices=("canonical", "matpower", "ac-cfm"), default="canonical"
     )
-    ingest.add_argument("--frequency", type=float, help="required for MATPOWER input")
+    ingest.add_argument(
+        "--frequency", type=float, help="required for MATPOWER and AC-CFM input"
+    )
     ingest.add_argument("files", type=Path, nargs="+")
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--workspace", type=Path, required=True)
     inspect.add_argument("version")
     inspect.add_argument("--history", type=int)
     inspect.add_argument("--horizon", type=int)
+    inspect.add_argument("--minimum-window-coverage", type=float)
     for name in ("run", "compare"):
         experiment = commands.add_parser(name)
         experiment.add_argument("--workspace", type=Path, required=True)
@@ -145,12 +148,14 @@ def main(argv=None):
             if (
                 args.history is not None
                 or args.horizon is not None
-                or "topology_count" not in manifest["quality"]
+                or args.minimum_window_coverage is not None
+                or "coverage_version" not in manifest["quality"]
             ):
                 manifest["quality"] = quality(
                     store.load(args.version),
                     history=2 if args.history is None else args.history,
                     horizon=2 if args.horizon is None else args.horizon,
+                    minimum_coverage=args.minimum_window_coverage or 0.0,
                 )
             print(
                 json.dumps(

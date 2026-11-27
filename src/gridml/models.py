@@ -13,7 +13,13 @@ from torch_geometric.nn import (
 )
 from torch_geometric.utils import to_dense_batch
 
-from .event_inputs import DEVICE_KINDS, EVENT_KINDS, EventBatch
+from .event_inputs import (
+    DEVICE_KINDS,
+    EVENT_KINDS,
+    PARAMETERS,
+    SOURCE_KINDS,
+    EventBatch,
+)
 from .representations import (
     HETERO_FEATURES,
     HETERO_RELATIONS,
@@ -169,28 +175,51 @@ class TemporalGraphModel(nn.Module):
 class EventEncoder(nn.Module):
     """Encode typed historical events and preserve one row per source record."""
 
-    def __init__(self, hidden: int):
+    def __init__(self, hidden: int, *, extended=True):
         super().__init__()
+        self.extended = extended
         self.kind = nn.Embedding(len(EVENT_KINDS), hidden)
         self.device = nn.Embedding(len(DEVICE_KINDS), hidden)
         self.time = nn.Linear(1, hidden)
+        if extended:
+            self.source = nn.Embedding(len(SOURCE_KINDS), hidden)
+            self.axis = nn.Embedding(2, hidden)
+            self.position = nn.Linear(1, hidden)
+            self.numeric = nn.Linear(2 * len(PARAMETERS), hidden)
         self.output = nn.Sequential(nn.LayerNorm(hidden), nn.GELU())
 
     def forward(self, events: EventBatch) -> Tensor:
         age = torch.log1p(-events.offset_s)[:, None]
-        return self.output(
+        features = (
             self.kind(events.event_kind)
             + self.device(events.device_kind)
             + self.time(age)
         )
+        if self.extended:
+            values = (
+                events.parameters.sign() * torch.log1p(events.parameters.abs())
+            ).to(age.dtype)
+            params = torch.cat(
+                (values * events.parameter_mask, events.parameter_mask.to(age.dtype)),
+                dim=1,
+            )
+            position = torch.log1p(events.frame_index.to(age.dtype))[:, None]
+            features = (
+                features
+                + self.source(events.source_kind)
+                + self.axis(events.axis)
+                + self.position(position)
+                + self.numeric(params)
+            )
+        return self.output(features)
 
 
 class EventTemporalModel(TemporalGraphModel):
     """Fuse event effects on from-bus, to-bus and direct branch with a frame GRU."""
 
-    def __init__(self, node_dim, edge_dim, hidden, horizon):
+    def __init__(self, node_dim, edge_dim, hidden, horizon, *, extended=True):
         super().__init__(node_dim, edge_dim, hidden, horizon)
-        self.event_encoder = EventEncoder(hidden)
+        self.event_encoder = EventEncoder(hidden, extended=extended)
         self.edge_embedding = nn.Linear(hidden * 5 + edge_dim + 1, hidden)
 
     def event_context(self, batch: TemporalBatch) -> tuple[Tensor, ...]:

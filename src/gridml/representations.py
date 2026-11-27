@@ -11,8 +11,9 @@ from torch_geometric.data import Batch as PyGBatch
 from torch_geometric.data import Data, HeteroData
 
 from .contracts import EntityOrder
-from .domain import BusInput, EventRecord, GridSnapshot, Sample, device_state
+from .domain import EventRecord, GridSnapshot, Power, Sample, device_state
 from .event_inputs import EventBatch, EventDevice, event_devices, index_history_events
+from .operating import resolve_operating
 
 NODE_CONTINUOUS = 7
 EDGE_CONTINUOUS = 5
@@ -20,6 +21,8 @@ NODE_DIM = NODE_CONTINUOUS * 2 + 6
 EDGE_DIM = EDGE_CONTINUOUS * 2 + 3
 GLOBAL_DIM = 2
 OBS_DIM = 2
+DYNAMIC_NODE = 6
+DYNAMIC_EDGE = 5
 KINDS = ("PQ", "PV", "Slack", "Isolated")
 HETERO_TERMINALS = {
     "branch": ("from_terminal", "to_terminal"),
@@ -58,47 +61,6 @@ def _masked_columns(rows, columns):
         [[value is not None for value in row] for row in rows], dtype=torch.bool
     ).reshape(-1, columns)
     return values, mask
-
-
-def _dispatch_by_bus(sample, states):
-    """Derive an injection only when all enabled device contributions are known."""
-    case, condition = sample.case, sample.condition
-    terms = defaultdict(list)
-    for load in case.loads:
-        if device_state(load, states).in_service:
-            point = condition.load.get(load.id, load)
-            terms[load.bus].append((point.p_mw, point.q_mvar, -1))
-    for gen in case.generators:
-        if device_state(gen, states).in_service:
-            point = condition.dispatch.get(gen.id)
-            terms[gen.bus].append(
-                (point.p_mw if point else None, point.q_mvar if point else None, 1)
-            )
-    computed = {}
-    for bus in case.buses:
-        explicit = condition.buses.get(bus.id, BusInput())
-        columns = []
-        for field, offset, allowed in (
-            ("p_mw", 0, {"PQ", "PV"}),
-            ("q_mvar", 1, {"PQ"}),
-        ):
-            value = getattr(explicit, field)
-            rows = terms[bus.id]
-            if (
-                value is None
-                and bus.kind in allowed
-                and rows
-                and all(row[offset] is not None for row in rows)
-            ):
-                value = sum(row[offset] * row[2] for row in rows)
-            columns.append(value)
-        computed[bus.id] = BusInput(
-            p_mw=columns[0],
-            q_mvar=columns[1],
-            vm_set_pu=explicit.vm_set_pu,
-            va_set_rad=explicit.va_set_rad,
-        )
-    return computed
 
 
 def recent_measurements(sample, observation, cutoff, allowed_sources):
@@ -144,7 +106,7 @@ def static_graph(
     categories = []
     # Derive exogenous setpoints from the input topology; historical frames may
     # expose their own solved states, but cannot retroactively change dispatch.
-    dispatch = _dispatch_by_bus(sample, sample.condition.states)
+    dispatch = resolve_operating(case, sample.condition).buses
     for bus, state in zip(case.buses, availability, strict=True):
         condition = dispatch[bus.id]
         usable_frame = frame is not None and (
@@ -152,7 +114,13 @@ def static_graph(
             or frame.stage == "pre_operating_point"
             or frame.converged is True
         )
-        solution = frame.buses.get(bus.id) if usable_frame else None
+        solution = (
+            frame.buses.get(bus.id)
+            if usable_frame
+            and state.in_service
+            and (frame.observed_devices is None or bus.id in frame.observed_devices)
+            else None
+        )
         rows.append(
             [
                 bus.base_kv,
@@ -396,19 +364,38 @@ class History:
     devices: dict[str, EventDevice] = dc_field(default_factory=dict)
 
 
-def temporal_graph(sample: Sample, history: int) -> History:
-    if sample.trajectory is None or not 0 < history <= len(sample.trajectory.frames):
+def temporal_graph(
+    sample: Sample, history: int, *, start=0, dynamic=False, cache=None
+) -> History:
+    if (
+        sample.trajectory is None
+        or history < 1
+        or start < 0
+        or start + history > len(sample.trajectory.frames)
+    ):
         raise ValueError("insufficient past frames")
-    frames = sample.trajectory.frames[:history]
+    frames = sample.trajectory.frames[start : start + history]
+    graphs = []
+    for index, frame in enumerate(frames, start):
+        graph = cache.get(index) if cache is not None else None
+        if graph is None:
+            graph = static_graph(sample, frame=frame)
+            if dynamic:
+                _add_dynamic_features(graph.data, sample, frame)
+            if cache is not None:
+                cache[index] = graph
+        graphs.append(graph)
     order = EntityOrder(
         sample.id,
         tuple(b.id for b in sample.case.buses),
         tuple(e.id for e in sample.case.branches),
         tuple(frame.time_s for frame in frames),
         time_axis=sample.trajectory.time_axis,
+        episode_id=sample.trajectory.id,
+        window_start=start,
     )
     return History(
-        tuple(static_graph(sample, frame=frame) for frame in frames),
+        tuple(graphs),
         order,
         tuple(
             event
@@ -417,6 +404,96 @@ def temporal_graph(sample: Sample, history: int) -> History:
         ),
         event_devices(sample.case),
     )
+
+
+def _add_dynamic_features(data, sample, frame):
+    case = sample.case
+    states = sample.condition.states | frame.states
+    observed = (
+        set(frame.observed_devices) if frame.observed_devices is not None else None
+    )
+    solved = (
+        frame.stage is None
+        or frame.stage == "pre_operating_point"
+        or frame.converged is True
+    )
+    loads, generators = defaultdict(list), defaultdict(list)
+
+    def collect(items, current, baseline, result):
+        for device in items:
+            was_online = device_state(device, sample.condition.states).in_service
+            now_online = device_state(device, states).in_service
+            if not (was_online or now_online):
+                continue
+            before = (
+                baseline.get(device.id, device)
+                if was_online
+                else Power(p_mw=0, q_mvar=0)
+            )
+            after = current.get(device.id) if now_online else Power(p_mw=0, q_mvar=0)
+            result[device.bus].append(
+                tuple(
+                    a - b if a is not None and b is not None else None
+                    for a, b in zip(
+                        (after.p_mw, after.q_mvar) if after else (None, None),
+                        (
+                            getattr(before, "p_mw", None),
+                            getattr(before, "q_mvar", None),
+                        ),
+                        strict=True,
+                    )
+                )
+            )
+
+    collect(case.loads, frame.loads, sample.condition.load, loads)
+    collect(case.generators, frame.generators, sample.condition.dispatch, generators)
+
+    def totals(rows):
+        return (
+            tuple(
+                sum(channel) if all(x is not None for x in channel) else None
+                for channel in zip(*rows, strict=True)
+            )
+            if rows
+            else (None, None)
+        )
+
+    def known(device):
+        return device_state(device, states).in_service and (
+            observed is None or device.id in observed
+        )
+
+    def powered(value):
+        return value / case.base_mva if value is not None else None
+
+    nodes, branches = [], []
+    for bus in case.buses:
+        state = frame.buses.get(bus.id) if solved else None
+        values = (state.p_mw, state.q_mvar) if state else (None, None)
+        node = (*values, *totals(loads[bus.id]), *totals(generators[bus.id]))
+        # Loads are recorded input even before a solve. PG/QG and branch flows require a usable solve.
+        if not solved:
+            node = (*node[:4], None, None)
+        nodes.append(
+            [powered(v) for v in node] if known(bus) else [None] * DYNAMIC_NODE
+        )
+    for branch in case.branches:
+        flow = frame.branches.get(branch.id) if solved and known(branch) else None
+        branches.append(
+            [
+                powered(flow.from_end.p_mw),
+                powered(flow.from_end.q_mvar),
+                powered(flow.to_end.p_mw),
+                powered(flow.to_end.q_mvar),
+                flow.loading_fraction,
+            ]
+            if flow
+            else [None] * DYNAMIC_EDGE
+        )
+    x, xm = _masked_columns(nodes, DYNAMIC_NODE)
+    e, em = _masked_columns(branches, DYNAMIC_EDGE)
+    data.x = torch.cat((data.x, x, xm), dim=1)
+    data.branch_attr = torch.cat((data.branch_attr, e, em), dim=1)
 
 
 def batch_graphs(entries: Sequence[Graph]) -> PyGBatch:
@@ -468,6 +545,10 @@ class Standardizer:
     node_scale: Tensor
     edge_center: Tensor
     edge_scale: Tensor
+    dynamic_node_center: Tensor | None = None
+    dynamic_node_scale: Tensor | None = None
+    dynamic_edge_center: Tensor | None = None
+    dynamic_edge_scale: Tensor | None = None
 
     @classmethod
     def fit(cls, training: Iterable[Graph]):
@@ -494,9 +575,16 @@ class Standardizer:
                 nodes.append(data.x)
                 branches.append(data.branch_attr)
         # Observation columns are optional and stay in their declared units.
+        dynamic = ()
+        if nodes[0].size(1) == NODE_DIM + DYNAMIC_NODE * 2:
+            dynamic = (
+                *stats([x[:, NODE_DIM:] for x in nodes], DYNAMIC_NODE),
+                *stats([x[:, EDGE_DIM:] for x in branches], DYNAMIC_EDGE),
+            )
         return cls(
             *stats([x[:, :NODE_DIM] for x in nodes], NODE_CONTINUOUS),
             *stats([x[:, :EDGE_DIM] for x in branches], EDGE_CONTINUOUS),
+            *dynamic,
         )
 
     def transform(self, graph: Graph) -> Graph:
@@ -514,15 +602,55 @@ class Standardizer:
             tensor[:, :n] = torch.where(
                 tensor[:, n : 2 * n].bool(), (tensor[:, :n] - center) / scale, 0
             )
+        if self.dynamic_node_center is not None:
+            for tensor, offset, center, scale in (
+                (data.x, NODE_DIM, self.dynamic_node_center, self.dynamic_node_scale),
+                (
+                    data.branch_attr,
+                    EDGE_DIM,
+                    self.dynamic_edge_center,
+                    self.dynamic_edge_scale,
+                ),
+            ):
+                n = len(center)
+                values, mask = (
+                    tensor[:, offset : offset + n],
+                    tensor[:, offset + n : offset + 2 * n],
+                )
+                values.copy_(torch.where(mask.bool(), (values - center) / scale, 0))
         return Graph(data, graph.order)
 
     def parameters(self) -> dict:
-        return {key: value.tolist() for key, value in vars(self).items()}
+        return {
+            key: value.tolist()
+            for key, value in vars(self).items()
+            if value is not None
+        }
 
     @classmethod
     def from_parameters(cls, values):
         stats = {}
+        dynamic = (
+            "dynamic_node_center",
+            "dynamic_node_scale",
+            "dynamic_edge_center",
+            "dynamic_edge_scale",
+        )
+        enabled = any(key in values for key in dynamic)
+        if enabled and not all(key in values for key in dynamic):
+            raise ValueError("incomplete dynamic preprocessing")
         for field, width in (
+            *(
+                tuple(
+                    zip(
+                        dynamic,
+                        (DYNAMIC_NODE, DYNAMIC_NODE, DYNAMIC_EDGE, DYNAMIC_EDGE),
+                        strict=True,
+                    )
+                )
+                if enabled
+                else ()
+            ),
             ("node_center", NODE_CONTINUOUS),
             ("node_scale", NODE_CONTINUOUS),
             ("edge_center", EDGE_CONTINUOUS),

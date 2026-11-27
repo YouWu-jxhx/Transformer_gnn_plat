@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from .domain import GridCase, GridSnapshot, OperatingCondition, device_state
+from .operating import resolve_operating
 
 
 @dataclass(frozen=True)
@@ -143,6 +144,9 @@ def validate_ac(
             ),
         )
     states = condition.states | snapshot.states
+    schedule = resolve_operating(
+        case, condition.model_copy(update={"states": states})
+    ).buses
     try:
         active, slack, islands = _topology(case, states, snapshot)
         missing = active - {
@@ -169,7 +173,7 @@ def validate_ac(
         if bus.id not in active:
             continue
         actual = snapshot.buses[bus.id]
-        setpoint = condition.buses.get(bus.id)
+        setpoint = schedule[bus.id]
         p = (
             actual.p_mw
             if actual.p_mw is not None

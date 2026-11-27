@@ -1,5 +1,7 @@
 # 科研功能验收记录
 
+本文是对应版本的历史记录。当前实现和实验见 [科研可靠性验收](RELIABILITY_VERIFICATION.md)。
+
 日期为 2026-11-27（Asia/Shanghai）。本轮在 Windows 的 Conda `power-ml` 上执行，使用 Python 3.11.18、PyTorch 2.14.1+cu126、PyG 2.8.1 和 RTX 4060 Laptop。依赖声明和 `uv.lock` 沿用基线。本轮执行日志、数据、权重和激活保存在本地 `.workspace/p1-verification/`。
 
 ## 测试与实际运行

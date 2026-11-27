@@ -9,6 +9,7 @@ from pydantic import Field, model_validator
 from torch import Tensor
 
 from .domain import Record, Sample, device_state
+from .operating import resolve_operating
 from .physics import branch_admittance
 
 Term = Literal[
@@ -62,7 +63,8 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
     case, condition = sample.case, sample.condition
     if sample.snapshot is not None and sample.snapshot.converged is False:
         raise ValueError("exclude known nonconverged cases from physics loss")
-    states = condition.states
+    operating = resolve_operating(case, condition)
+    states = operating.states
     base = case.base_mva
     node_map = {bus.id: i for i, bus in enumerate(case.buses)}
     node_active = [device_state(bus, states).in_service for bus in case.buses]
@@ -80,12 +82,7 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
             if not node_active[node]:
                 raise ValueError("online shunt connected to an unavailable terminal")
             shunt[node] += complex(item.g_pu, -item.b_pu)
-    load = defaultdict(list)
     generators = defaultdict(list)
-    for item in case.loads:
-        if device_state(item, states).in_service:
-            value = condition.load.get(item.id, item)
-            load[item.bus].append((value.p_mw, value.q_mvar))
     for item in case.generators:
         if device_state(item, states).in_service:
             generators[item.bus].append(
@@ -99,7 +96,7 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
         return value / scale if value is not None else inf
 
     for bus in case.buses:
-        schedule = condition.buses.get(bus.id)
+        schedule = operating.buses[bus.id]
         v_bounds.append((bus.vmin_pu, bus.vmax_pu))
         pq.append(
             (
@@ -126,14 +123,8 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
                 else inf,
             )
         )
-        demand.append(
-            tuple(
-                sum(column) / base if all(v is not None for v in column) else inf
-                for column in zip(*load[bus.id], strict=True)
-            )
-            if load[bus.id]
-            else (inf, inf)
-        )
+        load = operating.demand[bus.id]
+        demand.append((optional(load.p_mw, base), optional(load.q_mvar, base)))
         g_bounds.append(
             tuple(
                 sum(column) / base if all(v is not None for v in column) else inf
@@ -169,7 +160,9 @@ def ac_residuals(
     """Return residual vectors in p.u., radians or loading fraction, masked before arithmetic."""
     vm, va = voltage.double().unbind(dim=1)
     active, online = case.node_active, case.edge_active
-    v = torch.complex(vm * va.cos(), vm * va.sin())
+    vm_input = torch.where(active, vm, 0)
+    va_input = torch.where(active, va, 0)
+    v = torch.complex(vm_input * va_input.cos(), vm_input * va_input.sin())
     i, j = case.branch_index[:, online]
     yff, yft, ytf, ytt = case.admittance[online].unbind(dim=1)
     vf, vt = v[i], v[j]

@@ -1,5 +1,7 @@
 # 科研能力更新
 
+本文是对应版本的历史记录。当前实现和实验见 [科研可靠性验收](RELIABILITY_VERIFICATION.md)。
+
 变更以 `4eb25ff` 为基线。可复现的测试命令和边界见 [验证报告](RESEARCH_VERIFICATION.md)。
 
 | 原有缺口 | 更新及涉及文件 | 验证状态 |

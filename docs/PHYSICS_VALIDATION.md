@@ -11,3 +11,9 @@
 `physics.weights` 可选 `active_balance`、`reactive_balance`、`terminal_flow`、`voltage_bounds`、`generator_p_bounds`、`generator_q_bounds`、`thermal_bounds`、`loading`、`voltage_setpoint` 及 `reference_angle`。P、Q 和端口流使用同一案例 MVA 基准，电压按标幺值，角用弧度，热约束用最大两端视在功率与额定容量的比值。每项按其有效元素数聚合，停运支路和缺失比较量会屏蔽。计算以原始阻抗和设定值为准，独立于输入标准化。P 平衡使用有计划值的 PQ/PV 母线，Q 平衡使用有计划值的 PQ 母线。
 
 机组约束只在节点负荷及所有在线机组上下限已知时检查母线合计界。模型没有逐机组出力头，也没有自动求解 PV/PQ 切换或 OPF。报告分别列出监督误差、物理残差、可评估样本的物理可行率及可选 Solver 对比。离线核验脚本 `scripts/check_matpower_reference.py` 使用外部 MATPOWER `runpf`，不属于包的运行依赖。
+
+## 独立多母线基准
+
+`operating.resolve_operating` 共享设备状态、计划注入和负荷聚合。显式 P/Q 在物理上可指定的母线优先使用。由设备推导时，在线设备任一必要分量未知即遮蔽该分量。物理损失使用当前外生输入，不把参考解注入损失输入。
+
+测试使用独立 MATPOWER 8.1 产生的六母线参考，覆盖 Slack、PV、PQ、独立分岛和孤立母线，以及并联支路、变比、移相、并联导纳、停运支路和停运机组。对应测试检查物理残差、界限违反和 Mask 后的有限反传。生成命令见 [验收报告](RELIABILITY_VERIFICATION.md)。 [MATPOWER 参考手册](https://matpower.org/docs/MATPOWER-manual-8.1.pdf)

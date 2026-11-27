@@ -19,3 +19,9 @@ $version = .\scripts\power-ml.ps1 -m gridml ingest --workspace $work --adapter a
 划分诊断可检查网架身份、网络规模、工况、初始故障、Episode、原始物理来源和实际窗口交集。网架指纹保留并联重数，按稳定母线标签与在线端点判定。没有进行图同构规范化。日志位置适合单场景窗口，跨场景时间外推需要共同物理时间基准。
 
 配置 `quality_policy: exclude` 记录本次实验排除的样本和原因，原始数据仍可审查。短轨迹筛选会改变评估分布，尤其是在结局关联轨迹长度时。
+
+## 当前验证配置
+
+`configs/power-flow-accfm.yaml` 要求原始设备范围和求解前母线模式可匹配。优先选择第一条满足输入条件的全网 PF 输入，只有同谱系、紧随其后且明确成功的生产结果成为标签。旧处理版本的规范 JSON 仍可读取。若要从已经处理的旧输出重建此配对，请从原交换文件重导入，以保存 VG、阶段和日志信息。
+
+`configs/cascade-accfm-sliding.yaml` 按初始故障隔离 Episode，然后以历史 8、预测 12 和步长 8 展开。短尾巴只保留有观测的目标。待审、未知动作及不完整轨迹默认无法提供可靠负例。`gridml inspect --minimum-window-coverage <0-1>` 可重新生成覆盖报告。

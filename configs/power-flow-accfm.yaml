@@ -1,0 +1,7 @@
+task: power_flow
+model: edge_gnn
+strategy: initial_fault
+quality_policy: exclude
+epochs: 8
+batch_size: 4
+description: AC-CFM matched pre-solve input and converged full-network AC PF

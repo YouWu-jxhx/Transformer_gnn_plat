@@ -9,12 +9,15 @@ import yaml
 from pydantic import Field, model_validator
 
 from .contracts import Batch, EntityOrder, Target
+from .coverage import window_has_coverage
 from .dataset_audit import topology_key
 from .domain import Record
 from .interpretability import ProbeSettings
 from .models import build_model
 from .physics_loss import PhysicsLossConfig, ac_case_input
 from .representations import (
+    DYNAMIC_EDGE,
+    DYNAMIC_NODE,
     EDGE_DIM,
     GLOBAL_DIM,
     NODE_DIM,
@@ -28,6 +31,12 @@ from .representations import (
     temporal_graph,
 )
 from .splits import SplitEntry, Strategy, describe_split, make_split
+from .task_inputs import (
+    event_quality,
+    fault_input_view,
+    power_flow_eligibility,
+    power_flow_view,
+)
 from .tasks import labels_for
 
 TaskName = Literal[
@@ -62,6 +71,11 @@ class ExperimentConfig(Record):
     history: int = Field(default=2, ge=1)
     horizon: int = Field(default=2, ge=1)
     temporal_axis: Literal["seconds", "journal_step"] = "seconds"
+    window_stride: int = Field(default=0, ge=0)
+    partial_targets: bool = False
+    allow_unverified_events: bool = False
+    temporal_features: Literal["legacy", "dynamic"] = "dynamic"
+    minimum_window_coverage: float = Field(default=0, ge=0, le=1)
     quality_policy: Literal["error", "exclude"] = "error"
     require_recorded_states: bool = False
     device: Literal["cpu", "cuda"] = "cpu"
@@ -77,6 +91,7 @@ class ExperimentConfig(Record):
     observation_unit: str = "pu"
     observation_sources: tuple[str, ...] = ()
     fault_window_seconds: float | None = Field(default=None, gt=0)
+    fault_window_steps: int | None = Field(default=None, gt=0, strict=True)
     physics: PhysicsLossConfig | None = None
     probes: ProbeSettings | None = None
     description: str = ""
@@ -86,7 +101,8 @@ class ExperimentConfig(Record):
         if (self.task == "cascade") != (self.model in {"temporal", "event_temporal"}):
             raise ValueError("the standard runner pairs cascade with temporal models")
         if self.temporal_axis == "journal_step" and (
-            self.task != "cascade" or self.strategy == "temporal"
+            self.task not in {"cascade", "fault_prediction"}
+            or self.strategy == "temporal"
         ):
             raise ValueError(
                 "journal positions support cascade windows but not chronological splits"
@@ -99,15 +115,39 @@ class ExperimentConfig(Record):
             raise ValueError("amp requires cuda")
         if self.task == "fault_identification" and self.observation_seconds is None:
             raise ValueError("identification requires an explicit measurement cutoff")
-        if self.task == "fault_prediction" and self.fault_window_seconds is None:
-            raise ValueError("fault prediction requires a declared label window")
+        if self.task == "fault_prediction":
+            expected = (
+                self.fault_window_steps
+                if self.temporal_axis == "journal_step"
+                else self.fault_window_seconds
+            )
+            other = (
+                self.fault_window_seconds
+                if self.temporal_axis == "journal_step"
+                else self.fault_window_steps
+            )
+            if expected is None or other is not None:
+                raise ValueError(
+                    "fault prediction requires exactly one matching label window"
+                )
+        elif self.fault_window_steps is not None:
+            raise ValueError("fault_window_steps only applies to fault prediction")
         return self
 
 
-def read_config(path: Path) -> ExperimentConfig:
-    return ExperimentConfig.model_validate(
-        yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+def checkpoint_config(values) -> ExperimentConfig:
+    defaults = (
+        {"temporal_features": "legacy"} if values.get("task") == "cascade" else {}
     )
+    return ExperimentConfig.model_validate({**defaults, **values})
+
+
+def read_config(path: Path) -> ExperimentConfig:
+    try:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8-sig"))
+    except yaml.YAMLError as error:
+        raise ValueError(f"invalid experiment YAML {path}: {error}") from error
+    return ExperimentConfig.model_validate(raw)
 
 
 def _split_entry(sample, config):
@@ -126,25 +166,38 @@ def _split_entry(sample, config):
     if sample.trajectory:
         groups["episode"] = sample.trajectory.id
     if config.task == "cascade":
-        if (
-            not sample.trajectory
-            or len(sample.trajectory.frames) < config.history + config.horizon
+        if not sample.trajectory or len(sample.trajectory.frames) < config.history + (
+            1 if config.partial_targets else config.horizon
         ):
             raise ValueError(f"insufficient follow-up for {sample.id}")
         start = sample.trajectory.frames[0].time_s
         cutoff = sample.trajectory.frames[config.history - 1].time_s
-        end = sample.trajectory.frames[config.history + config.horizon - 1].time_s
+        last = len(sample.trajectory.frames) - 1
+        end = sample.trajectory.frames[
+            last
+            if config.window_stride
+            else min(last, config.history + config.horizon - 1)
+        ].time_s
     elif config.task == "fault_identification":
         end += config.observation_seconds
         cutoff = end
     elif config.task == "fault_prediction":
-        end += config.fault_window_seconds
+        end += config.fault_window_steps or config.fault_window_seconds
     return SplitEntry(
         id=sample.id, groups=groups, input_start=start, input_end=cutoff, target_end=end
     )
 
 
-def model_example(sample, config):
+def window_starts(sample, config, *, inference=False):
+    if config.task != "cascade":
+        return (0,)
+    trajectory = sample.trajectory
+    followup = 0 if inference else 1 if config.partial_targets else config.horizon
+    last = len(trajectory.frames) - config.history - followup if trajectory else -1
+    return range(0, last + 1, config.window_stride or (last + 1)) if last >= 0 else ()
+
+
+def model_example(sample, config, *, window_start=0, frame_cache=None):
     if config.task == "cascade":
         if (
             sample.trajectory is None
@@ -153,7 +206,15 @@ def model_example(sample, config):
             raise ValueError(
                 "cascade trajectory time axis does not match the experiment configuration"
             )
-        return temporal_graph(sample, config.history)
+        return temporal_graph(
+            sample,
+            config.history,
+            start=window_start,
+            dynamic=config.temporal_features == "dynamic",
+            cache=frame_cache,
+        )
+    if config.task == "fault_prediction":
+        sample = fault_input_view(sample)
     observed = config.task == "fault_identification"
     options = dict(
         observation=(config.observation_variable, config.observation_unit)
@@ -182,11 +243,32 @@ def normalized_example(graph, standardizer, temporal):
 
 def _quality_rejection(sample, config):
     if config.task == "power_flow":
-        if sample.snapshot is not None and sample.snapshot.converged is False:
-            return "exclude known nonconverged power-flow samples"
-        if config.physics is None or config.physics.supervised:
-            if sample.snapshot is None or sample.snapshot.converged is not True:
-                return "AC PF labels require a converged reference snapshot"
+        eligibility, reason = power_flow_eligibility(sample)
+        if eligibility == "unsuitable":
+            return reason
+        if eligibility == "physics_only" and (
+            config.physics is None or config.physics.supervised
+        ):
+            return "AC PF labels require a converged reference snapshot: " + reason
+    if config.task in {"cascade", "fault_prediction"}:
+        issues = event_quality(sample)
+        if issues and not config.allow_unverified_events:
+            return ", ".join(issues)
+    if (
+        config.task == "fault_identification"
+        and sample.trajectory
+        and sample.trajectory.time_axis != "seconds"
+    ):
+        return "fault identification requires physical measurement time"
+    if config.task == "fault_identification" and not any(
+        m.quality == "valid"
+        and (m.variable, m.unit)
+        == (config.observation_variable, config.observation_unit)
+        and m.time_s <= sample.condition.time_s + config.observation_seconds
+        and (not config.observation_sources or m.source in config.observation_sources)
+        for m in sample.measurements.records
+    ):
+        return "no independent observed measurements at the cutoff"
     if config.task != "cascade":
         return None
     trajectory = sample.trajectory
@@ -194,16 +276,11 @@ def _quality_rejection(sample, config):
         return "insufficient history"
     if trajectory.time_axis != config.temporal_axis:
         return "trajectory time axis differs from the experiment"
-    if len(trajectory.frames) < config.history + config.horizon:
+    if len(trajectory.frames) < config.history + (
+        1 if config.partial_targets else config.horizon
+    ):
         return "insufficient follow-up"
     if sample.simulation:
-        flags = set(sample.simulation.quality_flags)
-        if flags & {
-            "missing_event_journal",
-            "missing_after_initial",
-            "incomplete_simulation",
-        }:
-            return "incomplete simulator event history"
         if config.require_recorded_states and not sample.simulation.states_recorded:
             return "simulator physical snapshots were not recorded"
     return None
@@ -211,11 +288,28 @@ def _quality_rejection(sample, config):
 
 def prepare(samples, config, *, diagnostics=None):
     entries = {}
+    if config.task == "power_flow":
+        samples = tuple(power_flow_view(sample) for sample in samples)
     rejected = {
         sample.id: reason
         for sample in samples
         if (reason := _quality_rejection(sample, config)) is not None
     }
+    if config.task not in {"power_flow", "cascade"}:
+        for sample in samples:
+            if sample.id not in rejected:
+                try:
+                    target = labels_for(
+                        sample,
+                        config.task,
+                        fault_window_seconds=config.fault_window_seconds,
+                        fault_window_steps=config.fault_window_steps,
+                        allow_unverified_events=config.allow_unverified_events,
+                    )
+                    if not any(t.mask.any().item() for t in target.values()):
+                        rejected[sample.id] = "no valid target labels"
+                except ValueError as error:
+                    rejected[sample.id] = str(error)
     if rejected and config.quality_policy == "error":
         key, reason = next(iter(rejected.items()))
         raise ValueError(f"{key}: {reason}")
@@ -245,39 +339,107 @@ def prepare(samples, config, *, diagnostics=None):
     ac_inputs = {
         s.id: ac_case_input(s) for s in samples if physics_enabled and s.id in selected
     }
+    dropped_windows = {}
+    window_counts = {}
     for sample in samples:
         if sample.id not in selected:
             continue
-        targets = labels_for(
-            sample,
-            config.task,
-            history=config.history,
-            horizon=config.horizon,
-            fault_window_seconds=config.fault_window_seconds,
-            allow_unlabeled=unlabeled_allowed,
-        )
-        graph = model_example(sample, config)
-        if temporal:
-            times = tuple(
-                frame.time_s
-                for frame in sample.trajectory.frames[
-                    config.history : config.history + config.horizon
-                ]
+        frame_cache = {}
+        window_counts[sample.id] = 0
+        for start in window_starts(sample, config):
+            targets = labels_for(
+                sample,
+                config.task,
+                history=config.history,
+                horizon=config.horizon,
+                fault_window_seconds=config.fault_window_seconds,
+                fault_window_steps=config.fault_window_steps,
+                allow_unlabeled=unlabeled_allowed,
+                window_start=start,
+                partial=config.partial_targets,
+                allow_unverified_events=config.allow_unverified_events,
             )
-            graph = replace(graph, order=replace(graph.order, output_times=times))
-        if not unlabeled_allowed and not any(
-            target.mask.any().item() for target in targets.values()
-        ):
-            raise ValueError(f"sample {sample.id} has no valid labels")
-        entries[sample.id] = graph, targets
+            key = (sample.id, start)
+            if not unlabeled_allowed and not any(
+                t.mask.any().item() for t in targets.values()
+            ):
+                dropped_windows[f"{sample.id}@{start}"] = "no valid labels"
+                continue
+            if (
+                temporal
+                and config.minimum_window_coverage
+                and not window_has_coverage(
+                    sample, start, config.history, config.minimum_window_coverage
+                )
+            ):
+                dropped_windows[f"{sample.id}@{start}"] = (
+                    "insufficient history coverage"
+                )
+                continue
+            graph = model_example(
+                sample, config, window_start=start, frame_cache=frame_cache
+            )
+            if temporal:
+                stop = start + config.history
+                coords = tuple(
+                    frame.time_s
+                    for frame in sample.trajectory.frames[stop : stop + config.horizon]
+                )
+                graph = replace(
+                    graph,
+                    order=replace(
+                        graph.order,
+                        output_times=coords + (None,) * (config.horizon - len(coords)),
+                    ),
+                )
+            entries[key] = graph, targets
+            window_counts[sample.id] += 1
+    key_by_sample = {}
+    for pair in entries:
+        key_by_sample.setdefault(pair[0], []).append(pair)
+    partitions = {
+        part: [
+            pair for key in getattr(split, part) for pair in key_by_sample.get(key, [])
+        ]
+        for part in ("train", "validation", "test")
+    }
+    if not all(partitions.values()):
+        raise ValueError(
+            f"at least one partition has no eligible windows: { {k: len(v) for k, v in partitions.items()} }"
+        )
+    if diagnostics is not None:
+        diagnostics["window_counts"] = {
+            part: len(keys) for part, keys in partitions.items()
+        }
+        diagnostics["windows_by_sample"] = window_counts
+        diagnostics["excluded_windows"] = dropped_windows
 
-    standardizer = Standardizer.fit(
-        graph
-        for key in split.train
-        for graph in (entries[key][0].frames if temporal else (entries[key][0],))
-    )
+    training_graphs = {}
+    for pair in partitions["train"]:
+        graph = entries[pair][0]
+        if temporal:
+            for frame, coordinate in zip(
+                graph.frames, graph.order.input_times, strict=True
+            ):
+                training_graphs[(pair[0], coordinate)] = frame
+        else:
+            training_graphs[pair] = graph
+    standardizer = Standardizer.fit(training_graphs.values())
+    transformed_frames = {}
     for key, (graph, targets) in entries.items():
-        entries[key] = normalized_example(graph, standardizer, temporal), targets
+        if temporal:
+            normalized = []
+            for frame, coordinate in zip(
+                graph.frames, graph.order.input_times, strict=True
+            ):
+                frame_key = (key[0], coordinate)
+                if frame_key not in transformed_frames:
+                    transformed_frames[frame_key] = standardizer.transform(frame)
+                normalized.append(transformed_frames[frame_key])
+            graph = replace(graph, frames=tuple(normalized))
+        else:
+            graph = standardizer.transform(graph)
+        entries[key] = graph, targets
 
     def batch_source(keys, *, shuffle=False):
         def batches(epoch):
@@ -304,7 +466,7 @@ def prepare(samples, config, *, diagnostics=None):
                         for key in targets[0]
                     },
                     tuple(graph.order for graph in graphs),
-                    tuple(ac_inputs[key] for key in order[i : i + config.batch_size])
+                    tuple(ac_inputs[key[0]] for key in order[i : i + config.batch_size])
                     if physics_enabled
                     else None,
                 )
@@ -314,9 +476,9 @@ def prepare(samples, config, *, diagnostics=None):
     return (
         split,
         standardizer,
-        batch_source(split.train, shuffle=True),
-        batch_source(split.validation),
-        batch_source(split.test),
+        batch_source(partitions["train"], shuffle=True),
+        batch_source(partitions["validation"]),
+        batch_source(partitions["test"]),
     )
 
 
@@ -330,10 +492,17 @@ def experiment_model(config, task):
     if config.model in {"temporal", "event_temporal"}:
         return build_model(
             config.model,
-            node_dim=NODE_DIM,
-            edge_dim=EDGE_DIM,
+            node_dim=NODE_DIM
+            + (2 * DYNAMIC_NODE if config.temporal_features == "dynamic" else 0),
+            edge_dim=EDGE_DIM
+            + (2 * DYNAMIC_EDGE if config.temporal_features == "dynamic" else 0),
             hidden=config.hidden,
             horizon=config.horizon,
+            **(
+                {"extended": config.temporal_features == "dynamic"}
+                if config.model == "event_temporal"
+                else {}
+            ),
         )
     dims = NODE_DIM + OBS_DIM if config.task == "fault_identification" else NODE_DIM
     return build_model(

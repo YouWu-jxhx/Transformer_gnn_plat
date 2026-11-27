@@ -4,7 +4,10 @@ import hashlib
 import json
 from collections import Counter
 
+from .coverage import frame_coverage, window_has_coverage
 from .domain import device_state
+from .operating import operating_topology_issue
+from .task_inputs import power_flow_eligibility
 
 
 def topology_key(sample) -> str:
@@ -25,8 +28,8 @@ def _counts(counter):
     return dict(sorted(counter.items()))
 
 
-def audit_samples(samples, *, history=2, horizon=2):
-    if history < 1 or horizon < 1:
+def audit_samples(samples, *, history=2, horizon=2, minimum_coverage=0.0):
+    if history < 1 or horizon < 1 or not 0 <= minimum_coverage <= 1:
         raise ValueError("quality history and horizon must be positive")
     episodes = Counter(s.trajectory.id for s in samples if s.trajectory)
     sources = Counter(
@@ -46,8 +49,14 @@ def audit_samples(samples, *, history=2, horizon=2):
     convergence = Counter()
     loss = []
     configurations = {}
+    pf_status = {}
     for sample in samples:
         sample_issues = set()
+        category, reason = power_flow_eligibility(sample)
+        pf_status[sample.id] = {"status": category, "reason": reason}
+        topology_issue = operating_topology_issue(sample.case, sample.condition.states)
+        if topology_issue:
+            sample_issues.add(f"operating_topology:{topology_issue}")
         trajectory = sample.trajectory
         simulation = sample.simulation
         if sample.initial_fault:
@@ -78,6 +87,17 @@ def audit_samples(samples, *, history=2, horizon=2):
                     "events": len(trajectory.events),
                     "axis": trajectory.time_axis,
                     "span": trajectory.frames[-1].time_s - trajectory.frames[0].time_s,
+                    "coverage_by_frame": [
+                        frame_coverage(sample, frame) for frame in trajectory.frames
+                    ],
+                    "low_coverage_starts": [
+                        start
+                        for start in range(length - history + 1)
+                        if minimum_coverage
+                        and not window_has_coverage(
+                            sample, start, history, minimum_coverage
+                        )
+                    ],
                 }
             )
             if length < history:
@@ -145,6 +165,8 @@ def audit_samples(samples, *, history=2, horizon=2):
             issues[sample.id] = ordered
             flags.update(ordered)
     return {
+        "coverage_version": 1,
+        "power_flow_eligibility": pf_status,
         "topology_count": len({topology_key(s) for s in samples}),
         "operating_condition_count": len(
             {(s.case.id, s.condition.id) for s in samples}
