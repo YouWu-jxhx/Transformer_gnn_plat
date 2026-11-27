@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 
 from .adapters import DataAdapter
+from .dataset_audit import audit_samples
 from .domain import Sample
 
 SCHEMA_VERSION = 1
@@ -34,12 +35,18 @@ def write_json(path: Path, value: Any) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def _digest(value) -> str:
     return hashlib.sha256(canonical_bytes(value)).hexdigest()
 
 
-def quality(samples: Sequence[Sample]) -> dict:
+def quality(samples: Sequence[Sample], *, history=2, horizon=2) -> dict:
     return {
+        **audit_samples(samples, history=history, horizon=horizon),
         "sample_count": len(samples),
         "case_count": len({s.case.id for s in samples}),
         "episode_count": len({s.trajectory.id for s in samples if s.trajectory}),
@@ -75,18 +82,22 @@ class DatasetStore:
         samples = []
         raw = []
         for source in sources:
-            before = hashlib.sha256(source.read_bytes()).hexdigest()
+            source_files = getattr(adapter, "source_files", lambda path: (path,))
+            paths = tuple(source_files(source))
+            before = {path: file_sha256(path) for path in paths}
             imported = adapter.load(source)
-            after = hashlib.sha256(source.read_bytes()).hexdigest()
-            if before != after:
+            if tuple(source_files(source)) != paths or any(
+                before[path] != file_sha256(path) for path in paths
+            ):
                 raise ValueError(f"source changed during ingestion: {source}")
             samples.extend(imported)
-            raw.append(
+            raw.extend(
                 {
-                    "path": str(source.resolve()),
-                    "sha256": before,
+                    "path": str(path.resolve()),
+                    "sha256": digest,
                     "sample_ids": [sample.id for sample in imported],
                 }
+                for path, digest in before.items()
             )
         return self.save(samples, raw=raw, config=config)
 

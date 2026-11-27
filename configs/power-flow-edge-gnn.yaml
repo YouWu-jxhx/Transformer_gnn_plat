@@ -1,0 +1,4 @@
+task: power_flow
+model: edge_gnn
+epochs: 16
+description: GINE baseline with signed directed arcs and electrical branch features

@@ -1,0 +1,7 @@
+task: cascade
+model: event_temporal
+strategy: episode
+history: 2
+horizon: 2
+epochs: 16
+description: Historical device events fused into the framewise graph GRU

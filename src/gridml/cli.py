@@ -5,8 +5,9 @@ import json
 import logging
 from pathlib import Path
 
+from .accfm import AcCfmAdapter
 from .adapters import CanonicalAdapter, MatpowerAdapter
-from .data import DatasetStore, write_json
+from .data import DatasetStore, quality, write_json
 from .experiment_data import ExperimentConfig, read_config
 from .experiments import compare_runs, environment, run
 from .fixtures import generate
@@ -20,13 +21,15 @@ def _parser():
     ingest = commands.add_parser("ingest")
     ingest.add_argument("--workspace", type=Path, required=True)
     ingest.add_argument(
-        "--adapter", choices=("canonical", "matpower"), default="canonical"
+        "--adapter", choices=("canonical", "matpower", "ac-cfm"), default="canonical"
     )
     ingest.add_argument("--frequency", type=float, help="required for MATPOWER input")
     ingest.add_argument("files", type=Path, nargs="+")
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--workspace", type=Path, required=True)
     inspect.add_argument("version")
+    inspect.add_argument("--history", type=int)
+    inspect.add_argument("--horizon", type=int)
     for name in ("run", "compare"):
         experiment = commands.add_parser(name)
         experiment.add_argument("--workspace", type=Path, required=True)
@@ -35,6 +38,11 @@ def _parser():
         if name == "run":
             experiment.add_argument("--run-id")
             experiment.add_argument("--resume", action="store_true")
+            experiment.add_argument(
+                "--allow-source-change",
+                action="store_true",
+                help="resume a compatible checkpoint across a recorded source revision",
+            )
             experiment.add_argument("--probe", action="store_true")
         else:
             experiment.add_argument("--models", nargs="+", required=True)
@@ -115,12 +123,15 @@ def main(argv=None):
         if args.command == "environment":
             print(json.dumps(environment(), indent=2))
         elif args.command == "ingest":
-            if args.adapter == "matpower" and args.frequency is None:
-                raise ValueError("--frequency is required for MATPOWER input")
+            if args.adapter != "canonical" and args.frequency is None:
+                raise ValueError(
+                    "--frequency is required for MATPOWER and AC-CFM input"
+                )
+            adapters = {"matpower": MatpowerAdapter, "ac-cfm": AcCfmAdapter}
             adapter = (
-                MatpowerAdapter(args.frequency)
-                if args.adapter == "matpower"
-                else CanonicalAdapter()
+                CanonicalAdapter()
+                if args.adapter == "canonical"
+                else adapters[args.adapter](args.frequency)
             )
             version = DatasetStore(args.workspace).ingest(
                 args.files,
@@ -129,7 +140,18 @@ def main(argv=None):
             )
             print(version)
         elif args.command == "inspect":
-            manifest = DatasetStore(args.workspace).manifest(args.version)
+            store = DatasetStore(args.workspace)
+            manifest = store.manifest(args.version)
+            if (
+                args.history is not None
+                or args.horizon is not None
+                or "topology_count" not in manifest["quality"]
+            ):
+                manifest["quality"] = quality(
+                    store.load(args.version),
+                    history=2 if args.history is None else args.history,
+                    horizon=2 if args.horizon is None else args.horizon,
+                )
             print(
                 json.dumps(
                     {key: value for key, value in manifest.items() if key != "samples"},
@@ -146,6 +168,7 @@ def main(argv=None):
                 run_id=args.run_id,
                 resume=args.resume,
                 probe=args.probe,
+                allow_source_change=args.allow_source_change,
             )
             print(result)
         elif args.command == "compare":

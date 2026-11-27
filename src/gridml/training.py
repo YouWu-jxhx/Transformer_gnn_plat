@@ -108,6 +108,30 @@ class TrainingEngine:
         self.best_model = None
         self.stale = 0
         self.history = []
+        self.evaluation_terms = {}
+
+    def _auxiliary_terms(self, outputs, context):
+        terms = getattr(self.task, "auxiliary_terms", None)
+        return terms(outputs, batch_to_device(context, self.device)) if terms else {}
+
+    def _with_auxiliary(self, primary, terms):
+        loss = primary
+        details = {"supervised": float(primary.detach())}
+        weights = getattr(self.task, "auxiliary_weights", {})
+        if (
+            weights
+            and not any(count for _, count in terms.values())
+            and not self.task.has_supervision
+        ):
+            raise ValueError("physics-only batch has no comparable residual")
+        for name, (total, count) in terms.items():
+            if count:
+                mean = total / count
+                loss = loss + weights[name] * mean
+                details[name] = {"mean_square": float(mean.detach()), "count": count}
+            else:
+                details[name] = {"mean_square": None, "count": 0}
+        return loss, details
 
     def _train_epoch(self, batches: Iterable[Batch]) -> float:
         self.model.train()
@@ -118,7 +142,10 @@ class TrainingEngine:
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, enabled=self.amp):
                 outputs = self.model(inputs)
-                loss = self.task.loss(outputs, targets)
+                primary = self.task.loss(outputs, targets)
+                loss, _ = self._with_auxiliary(
+                    primary, self._auxiliary_terms(outputs, batch.context)
+                )
             if loss.ndim or not torch.isfinite(loss):
                 raise ValueError("task must produce a finite scalar loss")
             self.scaler.scale(loss).backward()
@@ -145,7 +172,14 @@ class TrainingEngine:
         predicted: dict[str, list[Tensor]] = {}
         values: dict[str, list[Tensor]] = {}
         masks: dict[str, list[Tensor]] = {}
+        totals = {}
         for outputs, batch in self.predict(batches):
+            if batch.context is not None:
+                for key, (value, count) in self._auxiliary_terms(
+                    batch_to_device(outputs, self.device), batch.context
+                ).items():
+                    total, seen = totals.get(key, (0.0, 0))
+                    totals[key] = total + float(value.detach()), seen + count
             for key, value in outputs.items():
                 predicted.setdefault(key, []).append(value)
             for key, target in batch.targets.items():
@@ -162,6 +196,11 @@ class TrainingEngine:
         loss = self.task.loss(
             batch_to_device(outputs, self.device), batch_to_device(targets, self.device)
         )
+        totals = {
+            key: (loss.new_tensor(total), count)
+            for key, (total, count) in totals.items()
+        }
+        loss, self.evaluation_terms = self._with_auxiliary(loss, totals)
         return float(loss.detach()), self.task.metrics(outputs, targets)
 
     def fit(

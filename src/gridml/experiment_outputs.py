@@ -3,26 +3,21 @@
 import math
 from dataclasses import asdict
 
-import torch
-
-from .domain import BranchFlow, BusState, GridSnapshot, Power
-from .interpretability import (
-    ActivationRecorder,
-    fit_probe,
-    linear_cka,
-    load_activations,
-    save_activations,
-)
-from .physics import validate_ac
-from .training import batch_to_device
+from .domain import BranchFlow, BusState, GridSnapshot, Power, device_state
+from .physics import Solver, compare_solver, validate_ac
 
 
 def _physics(sample, predictions):
     point, flows = {}, {}
     invalid = 0
+    reference = (
+        sample.snapshot
+        if sample.snapshot and sample.snapshot.converged is True
+        else None
+    )
     for bus in sample.case.buses:
         vm, va = predictions["voltage"][bus.id]
-        known = sample.snapshot.buses.get(bus.id)
+        known = reference.buses.get(bus.id) if reference else None
         if vm is None or va is None:
             continue
         if not all(math.isfinite(val) for val in (vm, va)) or vm <= 0:
@@ -50,11 +45,10 @@ def _physics(sample, predictions):
             loading_fraction=loading,
         )
     prediction = GridSnapshot(
-        time_s=sample.snapshot.time_s,
+        time_s=sample.condition.time_s,
         source="prediction",
         buses=point,
         branches=flows,
-        states=sample.snapshot.states,
     )
     report = [
         asdict(item) for item in validate_ac(sample.case, sample.condition, prediction)
@@ -70,10 +64,52 @@ def _physics(sample, predictions):
             "reason": f"{invalid} out-of-domain value(s)" if invalid else None,
         },
     )
-    return report
+    return prediction, report
 
 
-def export_outputs(engine, test, task, samples, config):
+def physics_summary(records):
+    required = {
+        "prediction_value_domain",
+        "island_reference_count",
+        "voltage_limits_pu",
+        "active_injection_mw",
+        "reactive_injection_mvar",
+        "terminal_flow_mw_mvar",
+    }
+    checked = passed = 0
+    counts = {}
+    for record in records:
+        checks = record["prediction"]
+        comparable = {entry["name"] for entry in checks if entry["passed"] is not None}
+        failed = any(entry["passed"] is False for entry in checks)
+        if failed or required <= comparable:
+            checked += 1
+            passed += not failed
+        for entry in checks:
+            counter = counts.setdefault(
+                entry["name"], {"passes": 0, "fails": 0, "unassessed": 0}
+            )
+            outcome = entry["passed"]
+            counter[
+                "passes"
+                if outcome is True
+                else "fails"
+                if outcome is False
+                else "unassessed"
+            ] += 1
+    return {
+        "samples": len(records),
+        "assessed": checked,
+        "passed": passed,
+        "unassessed": len(records) - checked,
+        "feasible_fraction": passed / checked if checked else None,
+        "by_check": counts,
+    }
+
+
+def export_outputs(
+    engine, test, task, samples, config, *, solver: Solver | None = None
+):
     rows, physics = [], []
     for outputs, batch in engine.predict(test(0)):
         per_sample = {order.sample_id: {} for order in batch.order}
@@ -91,11 +127,31 @@ def export_outputs(engine, test, task, samples, config):
                     else (order.sample_id,)
                 )
                 per_sample[order.sample_id][field] = {}
+                sample = samples[order.sample_id]
+                devices = (
+                    {
+                        d.id: d
+                        for d in (
+                            sample.case.buses
+                            if spec.level == "node"
+                            else sample.case.branches
+                        )
+                    }
+                    if config.task == "power_flow"
+                    else {}
+                )
                 for entity_id in ids:
                     vector = []
+                    device = devices.get(entity_id)
+                    eligible = (
+                        device is not None
+                        and device_state(device, sample.condition.states).in_service
+                    )
+                    if eligible and field == "loading":
+                        eligible = device.rate_mva is not None
                     for i, label in enumerate(spec.channels):
                         valid = bool(truth.mask[offset, i])
-                        value = float(values[offset, i]) if valid else None
+                        value = float(values[offset, i]) if valid or eligible else None
                         vector.append(value)
                         rows.append(
                             {
@@ -105,8 +161,14 @@ def export_outputs(engine, test, task, samples, config):
                                 "field": field,
                                 "channel": label,
                                 "time_s": order.output_times[i]
-                                if order.output_times
+                                if order.output_times and order.time_axis == "seconds"
                                 else None,
+                                **(
+                                    {"journal_step": int(order.output_times[i])}
+                                    if order.output_times
+                                    and order.time_axis == "journal_step"
+                                    else {}
+                                ),
                                 "valid": valid,
                                 "prediction": value,
                                 "target": float(truth.values[offset, i])
@@ -121,97 +183,37 @@ def export_outputs(engine, test, task, samples, config):
         if config.task == "power_flow":
             for sample_id, predicted in per_sample.items():
                 sample = samples[sample_id]
+                snapshot, checks = _physics(sample, predicted)
+                reference = (
+                    sample.snapshot
+                    if sample.snapshot and sample.snapshot.converged is True
+                    else None
+                )
                 physics.append(
                     {
                         "sample_id": sample_id,
-                        "prediction": _physics(sample, predicted),
+                        "prediction": checks,
+                        "injection_basis": "held_out_reference"
+                        if reference
+                        else "operating_schedule",
                         "reference": [
                             asdict(x)
                             for x in validate_ac(
-                                sample.case, sample.condition, sample.snapshot
+                                sample.case, sample.condition, reference
                             )
-                        ],
+                        ]
+                        if reference
+                        else [],
+                        "independent_solver": (
+                            [
+                                asdict(x)
+                                for x in compare_solver(
+                                    sample.case, sample.condition, snapshot, solver
+                                )
+                            ]
+                            if solver
+                            else None
+                        ),
                     }
                 )
     return rows, physics
-
-
-def run_probes(model, engine, train, test, directory, config):
-    fields = {
-        f"decoders.{config.task}.embedding": "edge",
-        f"decoders.{config.task}.readout": "edge",
-    }
-    recorder = ActivationRecorder(model, fields)
-    matrix = {"train": {}, "test": {}}
-    model.eval()
-    with torch.inference_mode():
-        for part, batches in (("train", train(0)), ("test", test(0))):
-            data = matrix[part]
-            for batch in batches:
-                start = len(recorder.records)
-                target = batch.targets[config.task]
-                with recorder.capture(
-                    batch.order, {name: target.mask[:, 0] for name in fields}
-                ):
-                    model(batch_to_device(batch.model_input, engine.device))
-                for activation in recorder.records[start:]:
-                    valid = activation.mask
-                    groups = [
-                        order.sample_id for order in batch.order for _ in order.edge_ids
-                    ]
-                    data.setdefault(activation.layer, []).append(
-                        (
-                            activation.tensor[valid],
-                            target.values[valid],
-                            [g for g, v in zip(groups, valid, strict=True) if v],
-                        )
-                    )
-    activation_path = directory / "activations.npz"
-    save_activations(activation_path, recorder.records)
-    reloaded = load_activations(activation_path)
-    if len(reloaded) != len(recorder.records) or any(
-        not torch.equal(a.tensor, b.tensor) or a.order != b.order
-        for a, b in zip(reloaded, recorder.records, strict=True)
-    ):
-        raise ValueError("activation round trip failed")
-
-    def stack(part, layer):
-        rows = matrix[part][layer]
-        return (
-            torch.cat([row[0] for row in rows]),
-            torch.cat([row[1] for row in rows]),
-            [group for row in rows for group in row[2]],
-        )
-
-    reports = []
-    layers = list(fields)
-    for layer in layers:
-        x, y, ids = stack("train", layer)
-        xt, yt, test_ids = stack("test", layer)
-        for width in (None, 8):
-            probe, report = fit_probe(
-                x,
-                y,
-                xt,
-                yt,
-                train_ids=ids,
-                test_ids=test_ids,
-                layer=layer,
-                target=config.task,
-                source=activation_path.name,
-                seed=config.seed,
-                classification=True,
-                hidden=width,
-                epochs=40,
-            )
-            weight_path = f"probe-{len(reports)}.pt"
-            torch.save(probe.state_dict(), directory / weight_path)
-            reports.append({**report, "weights": weight_path})
-    return {
-        "layers": layers,
-        "activation_count": len(reloaded),
-        "probes": reports,
-        "linear_cka": linear_cka(
-            stack("test", layers[0])[0], stack("test", layers[1])[0]
-        ),
-    }

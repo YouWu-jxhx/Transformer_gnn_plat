@@ -1,0 +1,4 @@
+task: power_flow
+model: hetero
+epochs: 16
+description: Typed bus, line, transformer, generator, load and shunt message passing

@@ -12,3 +12,9 @@ Task 使用 `loss(outputs, targets)` 和 `metrics(outputs, targets)`，Targets �
 | 动态级联 | 前 T 帧状态；未来 H 帧阶段事件，线路 ID 贯穿 | 多标签 BCE、全局及逐阶段指标 |
 
 合成任务仅检验接口、拟合和评价路径。故障预测负例须完成随访，识别任务由调用端定义传感器可用范围。潮流按 AC PF 记录，OPF 调度、PV/PQ 切换和不收敛样本需要单独定义协议。
+
+## 科研配置
+
+`power_flow` 可配置 `physics.supervised` 及逐项残差权重。`supervised: 0` 下，可使用无参考解的有效工况。声称不收敛的样本会根据质量策略拒绝或记为排除。通用 `Batch.context` 为该 Task 携带未标准化的电力输入。
+
+动态任务通过 `temporal_axis` 区分秒和日志步。事件特征只保留观测截止前记录。秒级 `fault_window_seconds` 进行自动标签生成时要求实际秒轴。`split_diagnostics` 记录质量排除、分组交集有关信息和可比较的窗口。

@@ -4,10 +4,23 @@ from collections.abc import Mapping
 
 import torch
 from torch import Tensor, nn
-from torch_geometric.nn import SAGEConv, TransformerConv, global_mean_pool
+from torch_geometric.nn import (
+    GINEConv,
+    HeteroConv,
+    SAGEConv,
+    TransformerConv,
+    global_mean_pool,
+)
 from torch_geometric.utils import to_dense_batch
 
-from .representations import TemporalBatch
+from .event_inputs import DEVICE_KINDS, EVENT_KINDS, EventBatch
+from .representations import (
+    HETERO_FEATURES,
+    HETERO_RELATIONS,
+    NODE_DIM,
+    OBS_DIM,
+    TemporalBatch,
+)
 
 
 class SpatialEncoder(nn.Module):
@@ -17,6 +30,13 @@ class SpatialEncoder(nn.Module):
         self.encoder = nn.Linear(node_dim, hidden)
         if kind == "graphsage":
             self.spatial = SAGEConv(hidden, hidden)
+        elif kind == "edge_gnn":
+            self.spatial = GINEConv(
+                nn.Sequential(
+                    nn.Linear(hidden, hidden), nn.GELU(), nn.Linear(hidden, hidden)
+                ),
+                edge_dim=edge_dim + 1,
+            )
         elif kind == "transformer":
             if hidden % heads:
                 raise ValueError("hidden size must be divisible by attention heads")
@@ -35,11 +55,14 @@ class SpatialEncoder(nn.Module):
         x = torch.nn.functional.gelu(self.encoder(graph.x))
         if self.kind == "graphsage":
             x = x + self.spatial(x, graph.edge_index)
-        elif self.kind == "transformer":
+        elif self.kind in {"edge_gnn", "transformer"}:
             arc = torch.cat(
                 (graph.branch_attr[graph.arc_branch_index], graph.arc_direction), dim=1
             )
             x = x + self.spatial(x, graph.edge_index, arc)
+        else:
+            x = x + self.spatial(x)
+        if self.kind == "transformer":
             dense, mask = to_dense_batch(x, graph.batch, batch_size=graph.num_graphs)
             present, _ = to_dense_batch(
                 graph.node_present, graph.batch, batch_size=graph.num_graphs
@@ -51,8 +74,6 @@ class SpatialEncoder(nn.Module):
                 dense, dense, dense, key_padding_mask=~active, need_weights=False
             )
             x = x + attention[mask]
-        else:
-            x = x + self.spatial(x)
         return self.output(self.norm(x)) * graph.node_present[:, None]
 
 
@@ -123,7 +144,11 @@ class TemporalGraphModel(nn.Module):
         self.temporal = nn.GRUCell(hidden, hidden)
         self.decoder = EntityDecoder(hidden, hidden, horizon)
 
+    def event_context(self, batch: TemporalBatch) -> tuple[Tensor, ...] | None:
+        return None
+
     def forward(self, batch: TemporalBatch) -> dict[str, Tensor]:
+        context = self.event_context(batch)
         state = batch.elapsed_s.new_zeros(
             (batch.elapsed_s.size(0), self.temporal.hidden_size)
         )
@@ -131,15 +156,142 @@ class TemporalGraphModel(nn.Module):
             encoded = self.spatial(graph)
             left, right = graph.branch_index
             timing = torch.log1p(batch.elapsed_s[:, t : t + 1])
-            embedded = self.edge_embedding(
-                torch.cat(
-                    (encoded[left], encoded[right], graph.branch_attr, timing), dim=1
-                )
-            )
+            features = (encoded[left], encoded[right], graph.branch_attr, timing)
+            if context is not None:
+                features += (context[t],)
+            embedded = self.edge_embedding(torch.cat(features, dim=1))
             state = torch.where(
                 graph.branch_present[:, None], self.temporal(embedded, state), state
             )
         return {"events": self.decoder(state)}
+
+
+class EventEncoder(nn.Module):
+    """Encode typed historical events and preserve one row per source record."""
+
+    def __init__(self, hidden: int):
+        super().__init__()
+        self.kind = nn.Embedding(len(EVENT_KINDS), hidden)
+        self.device = nn.Embedding(len(DEVICE_KINDS), hidden)
+        self.time = nn.Linear(1, hidden)
+        self.output = nn.Sequential(nn.LayerNorm(hidden), nn.GELU())
+
+    def forward(self, events: EventBatch) -> Tensor:
+        age = torch.log1p(-events.offset_s)[:, None]
+        return self.output(
+            self.kind(events.event_kind)
+            + self.device(events.device_kind)
+            + self.time(age)
+        )
+
+
+class EventTemporalModel(TemporalGraphModel):
+    """Fuse event effects on from-bus, to-bus and direct branch with a frame GRU."""
+
+    def __init__(self, node_dim, edge_dim, hidden, horizon):
+        super().__init__(node_dim, edge_dim, hidden, horizon)
+        self.event_encoder = EventEncoder(hidden)
+        self.edge_embedding = nn.Linear(hidden * 5 + edge_dim + 1, hidden)
+
+    def event_context(self, batch: TemporalBatch) -> tuple[Tensor, ...]:
+        events = batch.events
+        if events is None:
+            raise ValueError("event_temporal requires indexed historical events")
+        encoded = self.event_encoder(events)
+
+        def aggregate(mapping, count, frame):
+            event_ids, entities = mapping
+            at_frame = events.frame_index[event_ids] == frame
+            return encoded.new_zeros((count, encoded.size(1))).index_add(
+                0,
+                entities[at_frame],
+                encoded[event_ids[at_frame]],
+            )
+
+        context = []
+        for t, graph in enumerate(batch.frames):
+            left, right = graph.branch_index
+            nodes = aggregate(events.node_events, graph.num_nodes, t)
+            branches = aggregate(events.branch_events, graph.branch_attr.size(0), t)
+            context.append(torch.cat((nodes[left], nodes[right], branches), dim=1))
+        return tuple(context)
+
+
+class HeterogeneousModel(nn.Module):
+    """Typed equipment messages with canonical-order bus and physical-branch heads."""
+
+    def __init__(self, node_dim, edge_dim, global_dim, hidden, fields, *, heads=4):
+        super().__init__()
+        extra = OBS_DIM if node_dim > NODE_DIM else 0
+        dimensions = {
+            "bus": node_dim,
+            **{kind: width + extra for kind, width in HETERO_FEATURES.items()},
+        }
+        self.encoders = nn.ModuleDict(
+            {kind: nn.Linear(width, hidden) for kind, width in dimensions.items()}
+        )
+        self.layers = nn.ModuleList(
+            [
+                HeteroConv(
+                    {
+                        relation: SAGEConv(
+                            (hidden, hidden), hidden, root_weight=False, bias=False
+                        )
+                        for relation in HETERO_RELATIONS
+                    },
+                    aggr="sum",
+                )
+                for _ in range(2)
+            ]
+        )
+        self.fields = dict(fields)
+        self.decoders = nn.ModuleDict(
+            {
+                name: EntityDecoder(
+                    hidden + (global_dim if level == "graph" else 0), hidden, channels
+                )
+                for name, (level, channels) in fields.items()
+            }
+        )
+
+    def forward(self, graph):
+        states = {
+            kind: torch.nn.functional.gelu(encode(graph[kind].x))
+            * graph[kind].present[:, None]
+            for kind, encode in self.encoders.items()
+        }
+        for layer in self.layers:
+            messages = layer(states, graph.edge_index_dict)
+            states = {
+                kind: torch.nn.functional.gelu(state + messages[kind])
+                * graph[kind].present[:, None]
+                for kind, state in states.items()
+            }
+        line, transformer = graph["branch"], graph["transformer"]
+        counts = line.ptr.diff() + transformer.ptr.diff()
+        starts = torch.cat((counts.new_zeros(1), counts.cumsum(0)[:-1]))
+        physical = torch.cat(
+            [
+                starts[part.batch] + part.canonical_position
+                for part in (line, transformer)
+            ]
+        )
+        edges = torch.cat((states["branch"], states["transformer"]))[physical.argsort()]
+        nodes, bus_batch = states["bus"], graph["bus"].batch
+        pooled = global_mean_pool(nodes, bus_batch, size=graph.num_graphs)
+        active = global_mean_pool(
+            graph["bus"].present.float(), bus_batch, size=graph.num_graphs
+        )
+        pooled = pooled / active.clamp(min=1e-8)[:, None]
+        features = {
+            "node": nodes,
+            "edge": edges,
+            "graph": torch.cat((pooled, graph.u), dim=1),
+        }
+        return {
+            key: decoder(features[self.fields[key][0]])
+            for key, decoder in self.decoders.items()
+        }
 
 
 MODELS = {
@@ -147,6 +299,9 @@ MODELS = {
     "graphsage": lambda **options: StaticModel(kind="graphsage", **options),
     "transformer": lambda **options: StaticModel(kind="transformer", **options),
     "temporal": TemporalGraphModel,
+    "edge_gnn": lambda **options: StaticModel(kind="edge_gnn", **options),
+    "event_temporal": EventTemporalModel,
+    "hetero": HeterogeneousModel,
 }
 
 

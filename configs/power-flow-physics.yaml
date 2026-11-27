@@ -1,0 +1,14 @@
+task: power_flow
+model: edge_gnn
+epochs: 16
+physics:
+  supervised: 1.0
+  weights:
+    active_balance: 0.2
+    reactive_balance: 0.2
+    terminal_flow: 0.1
+    voltage_bounds: 0.2
+    voltage_setpoint: 0.2
+    reference_angle: 0.1
+    thermal_bounds: 0.1
+description: Supervisory and per-unit differentiable AC residuals

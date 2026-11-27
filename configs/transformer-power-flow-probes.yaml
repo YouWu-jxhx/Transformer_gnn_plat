@@ -1,0 +1,24 @@
+task: power_flow
+model: transformer
+epochs: 12
+probes:
+  epochs: 30
+  widths: [null, 8]
+  layers:
+    - layer: spatial.encoder
+      level: node
+      targets:
+        - {field: voltage, channel: vm_pu}
+    - layer: spatial.spatial
+      level: node
+      targets:
+        - {field: voltage, channel: va_rad}
+    - layer: spatial.attention
+      level: node
+      layout: tuple_dense_nodes
+      targets:
+        - {field: voltage, channel: vm_pu}
+    - layer: decoders.flow.embedding
+      level: edge
+      targets:
+        - {field: flow, channel: pf_pu}

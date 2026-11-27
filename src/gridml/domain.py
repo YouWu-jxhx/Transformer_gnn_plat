@@ -2,7 +2,7 @@
 
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
 NonEmptyStr = Annotated[str, Field(min_length=1)]
 
@@ -168,6 +168,12 @@ class GridSnapshot(Record):
     buses: dict[str, BusState] = Field(default_factory=dict)
     branches: dict[str, BranchFlow] = Field(default_factory=dict)
     generators: dict[str, Power] = Field(default_factory=dict)
+    loads: dict[str, Power] = Field(default_factory=dict)
+    stage: str | None = None
+    generation: int | None = Field(default=None, ge=0)
+    local_depth: int | None = Field(default=None, ge=0)
+    graph_parent: str | None = None
+    observed_devices: tuple[str, ...] | None = None
 
 
 class Measurement(Record):
@@ -200,6 +206,29 @@ class EventRecord(Record):
     time_s: float
     source: NonEmptyStr
     parameters: dict[str, float] = Field(default_factory=dict)
+    source_kind: str | None = None
+
+
+class InitialFault(Record):
+    id: NonEmptyStr
+    device_ids: tuple[str, ...]
+
+
+class SimulationProvenance(Record):
+    simulator: NonEmptyStr
+    schema_version: int
+    observation_version: int | None = None
+    scenario_id: str
+    seed: int
+    case_sha256: str
+    plan_sha256: str | None = None
+    status: str
+    load_scale: float = Field(gt=0)
+    states_recorded: bool
+    terminal_available: bool
+    configuration: dict[str, JsonValue] = Field(default_factory=dict)
+    summary: dict[str, JsonValue] = Field(default_factory=dict)
+    quality_flags: tuple[str, ...] = ()
 
 
 class Trajectory(Record):
@@ -207,6 +236,8 @@ class Trajectory(Record):
     frames: tuple[GridSnapshot, ...] = Field(min_length=1)
     events: tuple[EventRecord, ...] = ()
     results: dict[str, float] = Field(default_factory=dict)
+    time_axis: Literal["seconds", "journal_step"] = "seconds"
+    terminal: GridSnapshot | None = None
 
     @model_validator(mode="after")
     def check_order(self) -> Self:
@@ -231,6 +262,8 @@ class Sample(Record):
     snapshot: GridSnapshot | None = None
     measurements: MeasurementSet = Field(default_factory=MeasurementSet)
     trajectory: Trajectory | None = None
+    initial_fault: InitialFault | None = None
+    simulation: SimulationProvenance | None = None
     groups: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, dict[str, float | None]] = Field(default_factory=dict)
 
@@ -249,7 +282,14 @@ class Sample(Record):
             ((m.device_id for m in self.measurements.records), devices),
         ]
         frames = (self.snapshot,) if self.snapshot else ()
+        if self.initial_fault:
+            fault_ids = self.initial_fault.device_ids
+            if len(fault_ids) != len(set(fault_ids)):
+                raise ValueError("duplicate initial fault device")
+            references.append((fault_ids, devices))
         if self.trajectory:
+            if self.trajectory.terminal:
+                frames += (self.trajectory.terminal,)
             frames += self.trajectory.frames
             references.append(((e.device_id for e in self.trajectory.events), devices))
         for frame in frames:
@@ -258,7 +298,9 @@ class Sample(Record):
                     (frame.buses, buses),
                     (frame.branches, branches),
                     (frame.generators, generators),
+                    (frame.loads, loads),
                     (frame.states, devices),
+                    (frame.observed_devices or (), devices),
                 ]
             )
         for used, allowed in references:

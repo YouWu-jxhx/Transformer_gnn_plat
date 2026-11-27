@@ -10,6 +10,7 @@ from torch.nn import functional as F
 from . import metrics
 from .contracts import FieldSpec, Target
 from .domain import Sample, device_state
+from .physics_loss import PhysicsLossConfig, batch_residual_terms
 
 Mode = Literal["regression", "binary", "soft_probability", "sequence", "ranking"]
 
@@ -98,14 +99,48 @@ class SupervisedTask:
         return output
 
 
-def task_for(name: str, horizon: int = 2) -> SupervisedTask:
+@dataclass(frozen=True)
+class PowerFlowTask(SupervisedTask):
+    physics: PhysicsLossConfig
+
+    @property
+    def has_supervision(self):
+        return self.physics.supervised > 0
+
+    @property
+    def auxiliary_weights(self):
+        return {
+            key: weight for key, weight in self.physics.weights.items() if weight > 0
+        }
+
+    def loss(self, outputs, targets):
+        if not self.has_supervision:
+            return outputs["voltage"].sum() * 0
+        return self.physics.supervised * super().loss(outputs, targets)
+
+    def auxiliary_terms(self, outputs, context):
+        return (
+            batch_residual_terms(outputs, context, self.auxiliary_weights)
+            if self.auxiliary_weights
+            else {}
+        )
+
+
+def task_for(
+    name: str, horizon: int = 2, *, physics: PhysicsLossConfig | None = None
+) -> SupervisedTask:
     if name == "power_flow":
         fields = {
             "voltage": FieldSpec("node", ("vm_pu", "va_rad")),
             "flow": FieldSpec("edge", ("pf_pu", "qf_pu", "pt_pu", "qt_pu")),
             "loading": FieldSpec("edge", ("loading_fraction",)),
         }
-        return SupervisedTask(fields, dict.fromkeys(fields, "regression"))
+        modes = dict.fromkeys(fields, "regression")
+        return (
+            PowerFlowTask(fields, modes, physics)
+            if physics is not None
+            else SupervisedTask(fields, modes)
+        )
     if name == "cascade":
         if horizon < 1:
             raise ValueError("cascade horizon must be positive")
@@ -143,8 +178,17 @@ def labels_for(
     history: int = 2,
     horizon: int = 2,
     fault_window_seconds: float | None = None,
+    allow_unlabeled: bool = False,
 ) -> dict[str, Target]:
     if name == "power_flow":
+        if allow_unlabeled and (
+            sample.snapshot is None or sample.snapshot.converged is None
+        ):
+            return {
+                "voltage": make_target([(None, None)] * len(sample.case.buses), 2),
+                "flow": make_target([(None,) * 4] * len(sample.case.branches), 4),
+                "loading": make_target([(None,)] * len(sample.case.branches), 1),
+            }
         return _power_flow_labels(sample)
     if name == "cascade":
         if (
@@ -188,6 +232,7 @@ def labels_for(
         if (
             fault_window_seconds <= 0
             or trajectory is None
+            or trajectory.time_axis != "seconds"
             or trajectory.frames[0].time_s > start
             or trajectory.frames[-1].time_s < end
         ):

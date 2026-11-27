@@ -21,7 +21,8 @@ from scipy.stats import t as student_t
 from . import __version__
 from .data import DatasetStore, write_json
 from .experiment_data import ExperimentConfig, experiment_model, prepare
-from .experiment_outputs import export_outputs, run_probes
+from .experiment_outputs import export_outputs, physics_summary
+from .probe_pipeline import run_probes
 from .tasks import task_for
 from .training import TrainingEngine, seed_everything
 
@@ -99,8 +100,17 @@ def run(
     run_id: str | None = None,
     resume: bool = False,
     probe: bool = False,
+    solver=None,
+    allow_source_change: bool = False,
 ):
-    if probe and config.task not in {"fault_prediction", "fault_identification"}:
+    if allow_source_change and not resume:
+        raise ValueError("source migration applies only when resuming")
+    probe = probe or config.probes is not None
+    if (
+        probe
+        and config.probes is None
+        and config.task not in {"fault_prediction", "fault_identification"}
+    ):
         raise ValueError("the built-in probe requires a static binary fault task")
     run_id = run_id or f"{config.task}-{uuid4().hex[:12]}"
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run_id):
@@ -115,8 +125,11 @@ def run(
     torch.use_deterministic_algorithms(config.deterministic)
     seed_everything(config.seed)
     samples = DatasetStore(workspace).load(version)
-    split, scaler, train, validation, test = prepare(samples, config)
-    task = task_for(config.task, config.horizon)
+    diagnostics = {}
+    split, scaler, train, validation, test = prepare(
+        samples, config, diagnostics=diagnostics
+    )
+    task = task_for(config.task, config.horizon, physics=config.physics)
     model = experiment_model(config, task).to(config.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=8, gamma=0.55)
@@ -139,8 +152,26 @@ def run(
         "preprocessing": scaler.parameters(),
     }
     resumed_epoch = None
+    migrated_source = None
     if resume:
-        engine.load(directory / "last.pt", context=context)
+        checkpoint = directory / "last.pt"
+        expected = context
+        if allow_source_change:
+            saved = torch.load(checkpoint, map_location="cpu", weights_only=True)[
+                "context"
+            ]
+            upgraded = dict(saved)
+            upgraded["config"] = ExperimentConfig.model_validate(
+                saved["config"]
+            ).model_dump(mode="json", exclude={"epochs"})
+            upgraded["source_sha256"] = context["source_sha256"]
+            if upgraded != context:
+                raise ValueError(
+                    "source migration still requires identical config, split, preprocessing and dataset"
+                )
+            expected = saved
+            migrated_source = saved["source_sha256"]
+        engine.load(checkpoint, context=expected)
         resumed_epoch = engine.epoch
     else:
         directory.mkdir(parents=True, exist_ok=False)
@@ -155,7 +186,7 @@ def run(
     engine.use_best()
     test_loss, metrics = engine.evaluate(test(0))
     predictions, physics = export_outputs(
-        engine, test, task, {s.id: s for s in samples}, config
+        engine, test, task, {s.id: s for s in samples}, config, solver=solver
     )
     report = {
         **context,
@@ -163,11 +194,14 @@ def run(
         "parameters": sum(p.numel() for p in model.parameters()),
         "environment": provenance,
         "started_from_epoch": resumed_epoch,
+        "resumed_from_source_sha256": migrated_source,
         "completed_epoch": engine.epoch,
         "global_step": engine.global_step,
         "best_epoch": engine.best_epoch,
         "test_loss": test_loss,
+        "loss_components": engine.evaluation_terms,
         "test_metrics": metrics,
+        "split_diagnostics": diagnostics,
         "data_quality": DatasetStore(workspace).manifest(version)["quality"],
         "checkpoint": {"best": "best.pt", "last": "last.pt"},
         "probe_requested": probe,
@@ -179,6 +213,8 @@ def run(
     if physics:
         write_json(directory / "physics.json", physics)
         report["physics"] = "physics.json"
+        report["physical_feasibility"] = physics_summary(physics)
+        report["independent_solver_comparison"] = "physics.json" if solver else None
     if probe:
         write_json(
             directory / "probes.json",

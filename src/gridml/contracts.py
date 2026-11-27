@@ -28,6 +28,7 @@ class EntityOrder:
     edge_ids: tuple[str, ...]
     input_times: tuple[float, ...] = ()
     output_times: tuple[float, ...] = ()
+    time_axis: str = "seconds"
 
 
 @dataclass(frozen=True)
@@ -35,6 +36,7 @@ class Batch:
     model_input: Any
     targets: dict[str, Target]
     order: tuple[EntityOrder, ...]
+    context: Any = None
 
 
 class Task(Protocol):

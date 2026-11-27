@@ -42,3 +42,9 @@ $datasetVersion = .\scripts\power-ml.ps1 -m gridml ingest --workspace $gridmlWor
 - [现状](docs/STATUS.md)、[技术决策](docs/TECHNICAL_DECISIONS.md)、[风险登记](docs/RISK_REGISTER.md)、[验收报告](docs/ACCEPTANCE_REPORT.md)
 
 内置验收使用解析两母线潮流和离线合成线路/时序数据。模型预测的误差和物理检查独立记录。现实数据下的训练泛化、工业规模性能、外部求解器交叉运行和高级解释性分析需要分项验证。
+
+## 新增科研工作流
+
+在原有六个任务基础上新增 `edge_gnn`、`event_temporal` 和 `hetero`。可直接使用 `configs/power-flow-edge-gnn.yaml`、`configs/cascade-event-temporal.yaml`、`configs/power-flow-hetero.yaml` 训练。可微 AC 残差和内部表征分析有独立的 `configs/power-flow-physics.yaml` 和 `configs/transformer-power-flow-probes.yaml`。
+
+AC-CFM 原始场景通过 `ingest --adapter ac-cfm --frequency 60` 导入。使用 `configs/cascade-accfm.yaml` 时，事件位置来自上游日志。详见 [AC-CFM 接入](docs/AC_CFM_ADAPTER.md)、[改动与兼容性](docs/RESEARCH_UPDATE.md) 和 [验证报告](docs/RESEARCH_VERIFICATION.md)。

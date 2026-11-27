@@ -28,6 +28,14 @@ class Solver(Protocol):
     def solve(self, case: GridCase, condition: OperatingCondition) -> GridSnapshot: ...
 
 
+def branch_admittance(branch) -> tuple[complex, complex, complex, complex]:
+    """From/to pi-model coefficients in the canonical tap convention."""
+    y = 1 / complex(branch.r_pu, branch.x_pu)
+    half = y + complex(0, branch.b_pu / 2)
+    tap = branch.tap * complex(math.cos(branch.shift_rad), math.sin(branch.shift_rad))
+    return half / abs(tap) ** 2, -y / tap.conjugate(), -y / tap, half
+
+
 def ac_quantities(case, voltage: dict[str, complex], states=None) -> ACState:
     states = states or {}
     active = {bus.id for bus in case.buses if device_state(bus, states).in_service}
@@ -43,14 +51,10 @@ def ac_quantities(case, voltage: dict[str, complex], states=None) -> ACState:
         f, t = branch.from_bus, branch.to_bus
         if f not in active or t not in active:
             raise ValueError(f"active branch {branch.id} has unavailable terminal")
-        y = 1 / complex(branch.r_pu, branch.x_pu)
-        half = y + complex(0, branch.b_pu / 2)
-        tap = branch.tap * complex(
-            math.cos(branch.shift_rad), math.sin(branch.shift_rad)
-        )
+        yff, yft, ytf, ytt = branch_admittance(branch)
         vf, vt = voltage[f], voltage[t]
-        current_f = half / (abs(tap) ** 2) * vf - y / tap.conjugate() * vt
-        current_t = half * vt - y / tap * vf
+        current_f = yff * vf + yft * vt
+        current_t = ytf * vf + ytt * vt
         sf = case.base_mva * vf * current_f.conjugate()
         st = case.base_mva * vt * current_t.conjugate()
         flows[branch.id] = sf, st

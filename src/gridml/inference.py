@@ -11,8 +11,9 @@ from .experiment_data import (
     experiment_model,
     model_example,
     normalized_example,
+    pack_examples,
 )
-from .representations import Standardizer, batch_graphs, batch_histories
+from .representations import Standardizer
 from .tasks import task_for
 from .training import CHECKPOINT_FORMAT
 
@@ -40,7 +41,7 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
             normalized_example(model_example(sample, config), normalizer, temporal)
             for sample in subset
         ]
-        packed = batch_histories(examples) if temporal else batch_graphs(examples)
+        packed = pack_examples(examples, config)
         outputs = model(packed.to(device))
         for field, spec in task.fields.items():
             values = task.probability(field, outputs[field]).cpu()
@@ -79,10 +80,21 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                             "field": field,
                             "channel": label,
                             "input_end_s": example.order.input_times[-1]
+                            if temporal and config.temporal_axis == "seconds"
+                            else None
                             if temporal
                             else (
                                 sample.condition.time_s
                                 + (config.observation_seconds or 0)
+                            ),
+                            **(
+                                {
+                                    "input_end_journal_step": int(
+                                        example.order.input_times[-1]
+                                    )
+                                }
+                                if temporal and config.temporal_axis == "journal_step"
+                                else {}
                             ),
                             "eligible": eligible,
                             "prediction": value,

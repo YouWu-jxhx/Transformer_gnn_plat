@@ -1,0 +1,11 @@
+task: cascade
+model: event_temporal
+strategy: initial_fault
+temporal_axis: journal_step
+history: 8
+horizon: 12
+quality_policy: exclude
+require_recorded_states: true
+epochs: 6
+batch_size: 2
+description: AC-CFM journal positions, explicit secondary branch trips and isolated initial fault groups

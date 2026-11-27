@@ -17,6 +17,7 @@ Strategy = Literal[
     "operating_condition",
     "topology",
     "network_case",
+    "network_size",
     "temporal",
 ]
 
@@ -25,12 +26,14 @@ class SplitEntry(Record):
     id: str
     groups: dict[str, str] = Field(default_factory=dict)
     input_start: float = 0
+    input_end: float | None = None
     target_end: float = 0
 
     @model_validator(mode="after")
     def time_order(self):
-        if self.input_start > self.target_end:
-            raise ValueError("input_start follows target_end")
+        boundary = self.input_start if self.input_end is None else self.input_end
+        if not self.input_start <= boundary <= self.target_end:
+            raise ValueError("expected input_start <= input_end <= target_end")
         return self
 
 
@@ -150,3 +153,92 @@ def make_split(
     )
     audit_split(entries, split, independent)
     return split
+
+
+def _overlap(first, second):
+    """Report intersection across any two closed information windows."""
+    i = j = 0
+    left, right = sorted(first), sorted(second)
+    while i < len(left) and j < len(right):
+        a, b = left[i], right[j]
+        if max(a[0], b[0]) <= min(a[1], b[1]):
+            return True
+        if a[1] < b[1]:
+            i += 1
+        else:
+            j += 1
+    return False
+
+
+def describe_split(entries, split, group_key=None, *, axis="seconds"):
+    by_id = {entry.id: entry for entry in entries}
+    names = ("train", "validation", "test")
+    partitions = {name: [by_id[key] for key in getattr(split, name)] for name in names}
+    factors = (
+        "network_case",
+        "topology",
+        "network_size",
+        "operating_condition",
+        "initial_fault",
+        "episode",
+        "source_group",
+    )
+    if group_key and group_key not in factors:
+        factors += (group_key,)
+    pairs = (("train", "validation"), ("train", "test"), ("validation", "test"))
+    independence = {}
+    for factor in factors:
+        groups = {
+            name: {row.groups[factor] for row in rows if factor in row.groups}
+            for name, rows in partitions.items()
+        }
+        shared = {f"{a}:{b}": len(groups[a] & groups[b]) for a, b in pairs}
+        missing = {
+            name: sum(factor not in row.groups for row in rows)
+            for name, rows in partitions.items()
+        }
+        independence[factor] = {
+            "unique": {name: len(keys) for name, keys in groups.items()},
+            "missing": missing,
+            "shared": shared,
+            "isolated": not any(shared.values()) and not any(missing.values()),
+        }
+
+    def cutoff(row):
+        return row.input_start if row.input_end is None else row.input_end
+
+    windows = None
+    if axis == "seconds":
+        windows = {}
+        for a, b in pairs:
+            windows[f"{a}:{b}"] = {
+                "input_or_target": _overlap(
+                    [(r.input_start, r.target_end) for r in partitions[a]],
+                    [(r.input_start, r.target_end) for r in partitions[b]],
+                ),
+                "input": _overlap(
+                    [(r.input_start, cutoff(r)) for r in partitions[a]],
+                    [(r.input_start, cutoff(r)) for r in partitions[b]],
+                ),
+                "target": _overlap(
+                    [(cutoff(r), r.target_end) for r in partitions[a]],
+                    [(cutoff(r), r.target_end) for r in partitions[b]],
+                ),
+                "earlier_targets_vs_later_inputs": _overlap(
+                    [(cutoff(r), r.target_end) for r in partitions[a]],
+                    [(r.input_start, cutoff(r)) for r in partitions[b]],
+                ),
+            }
+    return {
+        "strategy": split.strategy,
+        "holdout_key": group_key
+        if split.strategy == "group"
+        else None
+        if split.strategy in {"random", "temporal"}
+        else split.strategy,
+        "time_axis": axis,
+        "window_overlap": windows,
+        "factor_independence": independence,
+        "partition_sizes": {key: len(rows) for key, rows in partitions.items()},
+        "purged_samples": list(split.dropped),
+    }

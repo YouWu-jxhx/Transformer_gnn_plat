@@ -3,6 +3,7 @@
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 
 import torch
 from torch import Tensor
@@ -10,7 +11,8 @@ from torch_geometric.data import Batch as PyGBatch
 from torch_geometric.data import Data, HeteroData
 
 from .contracts import EntityOrder
-from .domain import BusInput, GridSnapshot, Sample, device_state
+from .domain import BusInput, EventRecord, GridSnapshot, Sample, device_state
+from .event_inputs import EventBatch, EventDevice, event_devices, index_history_events
 
 NODE_CONTINUOUS = 7
 EDGE_CONTINUOUS = 5
@@ -19,11 +21,31 @@ EDGE_DIM = EDGE_CONTINUOUS * 2 + 3
 GLOBAL_DIM = 2
 OBS_DIM = 2
 KINDS = ("PQ", "PV", "Slack", "Isolated")
+HETERO_TERMINALS = {
+    "branch": ("from_terminal", "to_terminal"),
+    "transformer": ("from_terminal", "to_terminal"),
+    "generator": ("connected_to",),
+    "load": ("connected_to",),
+    "shunt": ("connected_to",),
+}
+HETERO_RELATIONS = tuple(
+    edge
+    for kind, relations in HETERO_TERMINALS.items()
+    for relation in relations
+    for edge in ((kind, relation, "bus"), ("bus", f"rev_{relation}", kind))
+)
+HETERO_FEATURES = {
+    "branch": EDGE_DIM,
+    "transformer": EDGE_DIM,
+    "generator": 15,
+    "load": 5,
+    "shunt": 5,
+}
 
 
 @dataclass(frozen=True)
 class Graph:
-    data: Data
+    data: Data | HeteroData
     order: EntityOrder
 
 
@@ -79,6 +101,30 @@ def _dispatch_by_bus(sample, states):
     return computed
 
 
+def recent_measurements(sample, observation, cutoff, allowed_sources):
+    recent = {}
+    if observation is None:
+        return recent
+    as_of = sample.condition.time_s if cutoff is None else cutoff
+    for measurement in sample.measurements.records:
+        if (measurement.variable, measurement.unit) != observation:
+            continue
+        if measurement.time_s > as_of or (
+            allowed_sources is not None and measurement.source not in allowed_sources
+        ):
+            continue
+        previous = recent.get(measurement.device_id)
+        if (
+            previous
+            and previous.time_s == measurement.time_s
+            and previous != measurement
+        ):
+            raise ValueError(f"ambiguous observation for {measurement.device_id}")
+        if previous is None or previous.time_s < measurement.time_s:
+            recent[measurement.device_id] = measurement
+    return recent
+
+
 def static_graph(
     sample: Sample,
     *,
@@ -101,7 +147,12 @@ def static_graph(
     dispatch = _dispatch_by_bus(sample, sample.condition.states)
     for bus, state in zip(case.buses, availability, strict=True):
         condition = dispatch[bus.id]
-        solution = frame.buses.get(bus.id) if frame else None
+        usable_frame = frame is not None and (
+            frame.stage is None
+            or frame.stage == "pre_operating_point"
+            or frame.converged is True
+        )
+        solution = frame.buses.get(bus.id) if usable_frame else None
         rows.append(
             [
                 bus.base_kv,
@@ -177,26 +228,7 @@ def static_graph(
         ),
     )
     if observation is not None:
-        variable, unit = observation
-        as_of = sample.condition.time_s if cutoff is None else cutoff
-        recent = {}
-        for measurement in sample.measurements.records:
-            if (measurement.variable, measurement.unit) != (variable, unit):
-                continue
-            if measurement.time_s > as_of or (
-                allowed_sources is not None
-                and measurement.source not in allowed_sources
-            ):
-                continue
-            previous = recent.get(measurement.device_id)
-            if (
-                previous
-                and previous.time_s == measurement.time_s
-                and previous != measurement
-            ):
-                raise ValueError(f"ambiguous observation for {measurement.device_id}")
-            if previous is None or previous.time_s < measurement.time_s:
-                recent[measurement.device_id] = measurement
+        recent = recent_measurements(sample, observation, cutoff, allowed_sources)
         obs = [recent.get(bus.id) for bus in case.buses]
         values, mask = _masked_columns(
             [
@@ -236,83 +268,132 @@ class GridData(Data):
 
 def heterogeneous_graph(
     sample: Sample,
+    *,
+    frame: GridSnapshot | None = None,
+    observation: tuple[str, str] | None = None,
+    cutoff: float | None = None,
+    allowed_sources: frozenset[str] | None = None,
 ) -> tuple[HeteroData, dict[str, tuple[str, ...]]]:
-    entry = static_graph(sample)
+    entry = static_graph(
+        sample,
+        frame=frame,
+        observation=observation,
+        cutoff=cutoff,
+        allowed_sources=allowed_sources,
+    )
     graph = HeteroData()
     graph["bus"].x = entry.data.x
     graph["bus"].num_nodes = len(entry.order.node_ids)
-    graph["bus"].present = entry.data.node_present
+    graph["bus"].present = graph.node_present = entry.data.node_present
+    graph.branch_present = entry.data.branch_present
     graph.u = entry.data.u
-    node_ids = {"bus": entry.order.node_ids}
-    bus_index = {device_id: i for i, device_id in enumerate(entry.order.node_ids)}
-    case = sample.case
-    groups = {
+    ids = {"bus": entry.order.node_ids, "physical_branch": entry.order.edge_ids}
+    bus_index = {key: i for i, key in enumerate(entry.order.node_ids)}
+    case, condition = sample.case, sample.condition
+    merged_states = condition.states | (frame.states if frame else {})
+    online_bus = {
+        bus.id for bus in case.buses if device_state(bus, merged_states).in_service
+    }
+    usable_frame = frame and (
+        frame.stage is None
+        or frame.stage == "pre_operating_point"
+        or frame.converged is True
+    )
+    recent = recent_measurements(sample, observation, cutoff, allowed_sources)
+    devices_by_type = {
         "branch": [b for b in case.branches if b.kind == "line"],
         "transformer": [b for b in case.branches if b.kind == "transformer"],
         "generator": case.generators,
         "load": case.loads,
         "shunt": case.shunts,
     }
-    edge_index = {device_id: i for i, device_id in enumerate(entry.order.edge_ids)}
-    for kind, devices in groups.items():
-        node_ids[kind] = tuple(device.id for device in devices)
-        states = [device_state(device, sample.condition.states) for device in devices]
+    edge_index = {key: i for i, key in enumerate(entry.order.edge_ids)}
+
+    def pu(value):
+        return value / case.base_mva if value is not None else None
+
+    def features(kind, device):
+        if kind == "generator":
+            point = (
+                frame.generators.get(device.id)
+                if usable_frame
+                else condition.dispatch.get(device.id)
+            )
+            return [
+                pu(device.pmin_mw),
+                pu(device.pmax_mw),
+                pu(device.qmin_mvar),
+                pu(device.qmax_mvar),
+                device.renewable,
+                pu(point.p_mw) if point else None,
+                pu(point.q_mvar) if point else None,
+            ]
+        if kind == "load":
+            point = (
+                frame.loads.get(device.id)
+                if usable_frame
+                else condition.load.get(device.id, device)
+            )
+            return [pu(point.p_mw), pu(point.q_mvar)] if point else [None, None]
+        return [device.g_pu, device.b_pu]
+
+    for kind, devices in devices_by_type.items():
+        ids[kind] = tuple(device.id for device in devices)
+        states = [device_state(device, merged_states) for device in devices]
         graph[kind].present = torch.tensor(
-            [state.present for state in states], dtype=torch.bool
+            [s.present for s in states], dtype=torch.bool
         )
         graph[kind].num_nodes = len(devices)
         if kind in {"branch", "transformer"}:
-            graph[kind].x = entry.data.branch_attr[[edge_index[d.id] for d in devices]]
-            relations = {
-                "from_terminal": [d.from_bus for d in devices],
-                "to_terminal": [d.to_bus for d in devices],
-            }
+            order = torch.tensor([edge_index[d.id] for d in devices], dtype=torch.long)
+            graph[kind].x = entry.data.branch_attr[order]
+            graph[kind].canonical_position = order
+            terminals = ([d.from_bus for d in devices], [d.to_bus for d in devices])
         else:
-            properties = {
-                "generator": (
-                    "pmin_mw",
-                    "pmax_mw",
-                    "qmin_mvar",
-                    "qmax_mvar",
-                    "renewable",
-                ),
-                "load": ("p_mw", "q_mvar"),
-                "shunt": ("g_pu", "b_pu"),
-            }
+            width = (HETERO_FEATURES[kind] - 1) // 2
             values, mask = _masked_columns(
                 [
-                    [
-                        getattr(device, attr) if state.present else None
-                        for attr in properties[kind]
-                    ]
+                    features(kind, device) if state.present else [None] * width
                     for device, state in zip(devices, states, strict=True)
                 ],
-                len(properties[kind]),
+                width,
             )
-            online = torch.tensor(
-                [state.in_service for state in states], dtype=torch.float32
+            active = torch.tensor([s.in_service for s in states], dtype=torch.float32)
+            graph[kind].x = torch.cat((values, mask, active[:, None]), dim=1)
+            terminals = ([d.bus for d in devices],)
+        if observation is not None:
+            rows = [recent.get(d.id) for d in devices]
+            values, mask = _masked_columns(
+                [
+                    [m.value if m and m.quality == "valid" and state.present else None]
+                    for m, state in zip(rows, states, strict=True)
+                ],
+                1,
             )
-            graph[kind].x = torch.cat((values, mask, online[:, None]), dim=1)
-            relations = {"connected_to": [d.bus for d in devices]}
-        for relation, terminals in relations.items():
+            graph[kind].x = torch.cat((graph[kind].x, values, mask), dim=1)
+            graph[kind].obs_time_s = torch.tensor(
+                [m.time_s if m else 0 for m in rows], dtype=torch.float64
+            )
+        for relation, connected in zip(HETERO_TERMINALS[kind], terminals, strict=True):
             pairs = [
                 (i, bus_index[bus])
-                for i, bus in enumerate(terminals)
-                if states[i].present
+                for i, bus in enumerate(connected)
+                if states[i].in_service and bus in online_bus
             ]
             indexes = (
                 torch.tensor(pairs, dtype=torch.long).reshape(-1, 2).T.contiguous()
             )
             graph[kind, relation, "bus"].edge_index = indexes
             graph["bus", f"rev_{relation}", kind].edge_index = indexes.flip(0)
-    return graph, node_ids
+    return graph, ids
 
 
 @dataclass(frozen=True)
 class History:
     frames: tuple[Graph, ...]
     order: EntityOrder
-    events: tuple
+    events: tuple[EventRecord, ...]
+    devices: dict[str, EventDevice] = dc_field(default_factory=dict)
 
 
 def temporal_graph(sample: Sample, history: int) -> History:
@@ -324,6 +405,7 @@ def temporal_graph(sample: Sample, history: int) -> History:
         tuple(b.id for b in sample.case.buses),
         tuple(e.id for e in sample.case.branches),
         tuple(frame.time_s for frame in frames),
+        time_axis=sample.trajectory.time_axis,
     )
     return History(
         tuple(static_graph(sample, frame=frame) for frame in frames),
@@ -331,8 +413,9 @@ def temporal_graph(sample: Sample, history: int) -> History:
         tuple(
             event
             for event in sample.trajectory.events
-            if event.time_s <= frames[-1].time_s
+            if frames[0].time_s <= event.time_s <= frames[-1].time_s
         ),
+        event_devices(sample.case),
     )
 
 
@@ -346,14 +429,23 @@ def batch_graphs(entries: Sequence[Graph]) -> PyGBatch:
 class TemporalBatch:
     frames: tuple[PyGBatch, ...]
     elapsed_s: Tensor
+    events: EventBatch | None = None
 
     def to(self, device):
         return TemporalBatch(
-            tuple(frame.to(device) for frame in self.frames), self.elapsed_s.to(device)
+            tuple(frame.to(device) for frame in self.frames),
+            self.elapsed_s.to(device),
+            self.events.to(device) if self.events is not None else None,
         )
 
 
-def batch_histories(histories: Sequence[History]) -> TemporalBatch:
+def batch_histories(
+    histories: Sequence[History], *, include_events=True
+) -> TemporalBatch:
+    if not histories:
+        raise ValueError("expected at least one history")
+    if len({history.order.time_axis for history in histories}) != 1:
+        raise ValueError("history time axes differ within a batch")
     width = len(histories[0].frames)
     if any(len(history.frames) != width for history in histories):
         raise ValueError("history lengths differ within a batch")
@@ -366,7 +458,8 @@ def batch_histories(histories: Sequence[History]) -> TemporalBatch:
         for _ in h.order.edge_ids
     ]
     elapsed = torch.tensor(times, dtype=torch.float32).reshape(-1, width)
-    return TemporalBatch(frames, elapsed)
+    events = index_history_events(histories) if include_events else None
+    return TemporalBatch(frames, elapsed, events)
 
 
 @dataclass(frozen=True)
@@ -382,8 +475,8 @@ class Standardizer:
         if not graphs:
             raise ValueError("cannot fit without training graphs")
 
-        def stats(name, dims):
-            data = torch.cat([getattr(graph.data, name) for graph in graphs])
+        def stats(columns, dims):
+            data = torch.cat(columns)
             values, mask = data[:, :dims].double(), data[:, dims : 2 * dims].bool()
             n = mask.sum(0).clamp(min=1)
             center = (values * mask).sum(0) / n
@@ -391,15 +484,32 @@ class Standardizer:
             std = variance.sqrt()
             return center.float(), torch.where(std > 1e-8, std, 1).float()
 
-        return cls(*stats("x", NODE_CONTINUOUS), *stats("branch_attr", EDGE_CONTINUOUS))
+        nodes, branches = [], []
+        for graph in graphs:
+            data = graph.data
+            if isinstance(data, HeteroData):
+                nodes.append(data["bus"].x)
+                branches.extend(data[kind].x for kind in ("branch", "transformer"))
+            else:
+                nodes.append(data.x)
+                branches.append(data.branch_attr)
+        # Observation columns are optional and stay in their declared units.
+        return cls(
+            *stats([x[:, :NODE_DIM] for x in nodes], NODE_CONTINUOUS),
+            *stats([x[:, :EDGE_DIM] for x in branches], EDGE_CONTINUOUS),
+        )
 
     def transform(self, graph: Graph) -> Graph:
         data = graph.data.clone()
-        for name, center, scale in (
-            ("x", self.node_center, self.node_scale),
-            ("branch_attr", self.edge_center, self.edge_scale),
+        if isinstance(data, HeteroData):
+            nodes = (data["bus"].x,)
+            edges = (data["branch"].x, data["transformer"].x)
+        else:
+            nodes, edges = (data.x,), (data.branch_attr,)
+        for tensor, center, scale in (
+            *((x, self.node_center, self.node_scale) for x in nodes),
+            *((x, self.edge_center, self.edge_scale) for x in edges),
         ):
-            tensor = getattr(data, name)
             n = len(center)
             tensor[:, :n] = torch.where(
                 tensor[:, n : 2 * n].bool(), (tensor[:, :n] - center) / scale, 0
