@@ -1,0 +1,45 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gridml"
+version = "0.1.0"
+description = "Power systems research infrastructure for scientific machine learning"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "numpy>=2.2,<3",
+    "scipy>=1.15,<2",
+    "pydantic>=2.11,<3",
+    "pyyaml>=6,<7",
+    "torch==2.14.1",
+    "torch-geometric==2.8.1",
+]
+
+[project.optional-dependencies]
+io = ["pyarrow>=19,<24", "h5py>=3.13,<4"]
+dev = ["pytest>=8,<10", "ruff>=0.11,<1", "hatchling==1.27.0"]
+
+[project.scripts]
+gridml = "gridml.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gridml"]
+
+[tool.uv]
+environments = ["sys_platform == 'win32' and platform_machine == 'AMD64'"]
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I"]

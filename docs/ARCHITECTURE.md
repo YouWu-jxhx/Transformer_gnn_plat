@@ -1,0 +1,18 @@
+# GridML 架构
+
+数据源经 Adapter 转为 Case、Sample 或 Trajectory。数据层在工作区保存内容哈希、来源和质量报告。划分以 Sample 元数据或完整 Episode 为单位。Representation 读取静态参数、截止时刻可用的工况和观测，生成 PyG 或自定义模型输入。任务独立生成有掩码的监督字段。训练器负责优化及恢复。预测完成后按样本和设备 ID 展开至可追踪记录。物理验证、模型解释及实验汇总均可独立调用。
+
+| 模块 | 输入与输出 | 上游依赖 |
+| --- | --- | --- |
+| domain | 有单位、ID 与状态的对象 | Pydantic |
+| adapters、data | 外部字节或表格 → GridCase/数据版本 | domain |
+| splits | 样本元数据 → 训练/验证/测试成员 | 标准库 |
+| representations | 工况、拓扑或测量 → PyG Data/HeteroData、时序张量 | domain、PyG |
+| models | 批量输入 → 命名预测字段 | PyTorch、PyG、contracts |
+| tasks | 原始目标 → 监督字段、损失和指标 | domain、contracts、metrics |
+| training | batch、模型和 Task → 优化、推理和 Checkpoint | contracts、PyTorch |
+| physics | 电压、注入和限值 → 有阈值的独立检查 | domain、NumPy |
+| interpretability | 命名层输出 → 带上下文的激活和 Probe | PyTorch |
+| experiments、cli | 可验证的配置 → 数据与实验记录 | 按入口组合以上模块 |
+
+扩展时提供结构兼容的 Adapter、Task、普通 nn.Module 或批次转换器。跨模块使用的张量、实体顺序和时间轴约定见相应 API 文档。新模块仅在有实际实现时创建。

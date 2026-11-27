@@ -1,0 +1,9 @@
+task: fault_identification
+model: mlp
+strategy: network_case
+observation_seconds: 0.25
+observation_variable: vm
+observation_unit: pu
+observation_sources: [synthetic-sensor]
+epochs: 16
+description: Synthetic partial observation classification

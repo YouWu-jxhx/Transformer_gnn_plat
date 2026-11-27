@@ -1,0 +1,5 @@
+task: criticality
+model: mlp
+strategy: network_case
+epochs: 16
+description: Synthetic consequence regression and ranking

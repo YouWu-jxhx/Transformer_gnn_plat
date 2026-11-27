@@ -1,0 +1,9 @@
+task: power_flow
+model: graphsage
+strategy: random
+epochs: 4
+batch_size: 8
+device: cuda
+amp: true
+deterministic: false
+description: CUDA mixed-precision acceptance on the analytic two-bus data

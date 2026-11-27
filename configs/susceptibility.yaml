@@ -1,0 +1,5 @@
+task: susceptibility
+model: graphsage
+strategy: operating_condition
+epochs: 16
+description: Synthetic Bernoulli frequency estimation from repeated cases

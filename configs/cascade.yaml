@@ -1,0 +1,8 @@
+task: cascade
+model: temporal
+strategy: episode
+history: 2
+horizon: 2
+epochs: 16
+device: cpu
+description: Synthetic offline multistep event baseline

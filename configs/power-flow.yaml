@@ -1,0 +1,10 @@
+task: power_flow
+model: graphsage
+strategy: random
+split_seed: 41
+seed: 19
+epochs: 16
+hidden: 32
+batch_size: 8
+device: cpu
+description: Analytic two-bus AC power-flow baseline

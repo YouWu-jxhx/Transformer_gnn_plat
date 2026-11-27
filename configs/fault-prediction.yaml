@@ -1,0 +1,9 @@
+task: fault_prediction
+model: transformer
+strategy: network_case
+split_seed: 41
+seed: 19
+epochs: 16
+fault_window_seconds: 5
+device: cpu
+description: Synthetic offline branch classification
