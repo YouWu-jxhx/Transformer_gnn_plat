@@ -17,6 +17,7 @@ from .domain import (
     Generator,
     GridCase,
     GridSnapshot,
+    LabelProtocol,
     Measurement,
     MeasurementSet,
     OperatingCondition,
@@ -238,6 +239,15 @@ def synthetic(index, rng):
                 outage_confirmed_at=0.8,
             )
             for key, value in consequence.items()
+        },
+        label_protocols={
+            "susceptibility": LabelProtocol(
+                source=SYNTHETIC_SOURCE,
+                protocol="synthetic Monte Carlo",
+                denominator=40,
+                denominator_scope="uniform",
+                distribution="independent Bernoulli per branch",
+            )
         },
         labels={
             "fault_prediction": faults,

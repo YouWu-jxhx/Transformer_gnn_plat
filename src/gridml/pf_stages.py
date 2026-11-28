@@ -5,6 +5,7 @@ import json
 
 from .domain import BusInput, PowerFlowProvenance, device_state
 from .operating import operating_topology_issue
+from .pf_conditions import reference_control_issue
 from .task_inputs import PF_STAGES, fixed_pf_modes, pf_exogenous_input
 
 
@@ -92,71 +93,86 @@ def _lineage(frame):
     return frame.generation, frame.local_depth, frame.graph_parent
 
 
-def _matching_reference(frame, result, case, states):
+def _reference_issue(frame, result, case, states):
     if (
         result is None
         or result.stage != PF_STAGES[frame.stage]
-        or result.converged is not True
         or _lineage(frame) != _lineage(result)
-        or not result.observed_devices
     ):
-        return False
+        return "reference_lineage: missing matching PF result"
+    if result.converged is not True:
+        return "reference_not_converged: PF result is not explicitly converged"
     live = {d.id for d in case.devices if device_state(d, states).in_service}
-    live_buses = {b.id for b in case.buses}
-    return (
-        live <= set(result.observed_devices)
-        and all(
-            device_state(d, states) == device_state(d, states | result.states)
-            for d in case.devices
-        )
-        and live_buses == set(result.observed_devices) & result.buses.keys()
-        and all(
-            frame.shunt_admittances.get(d.id) == result.shunt_admittances.get(d.id)
-            for d in case.shunts
-        )
-        and all(
-            frame.loads.get(d.id) == result.loads.get(d.id)
-            for d in case.loads
-            if d.id in live
-        )
-        and all(
-            frame.voltage_setpoints.get(key) == result.voltage_setpoints.get(key)
-            for key in live_buses
-            if key in frame.voltage_setpoints and key in result.voltage_setpoints
-        )
-        and all(
-            result.buses[key].vm_pu is not None
-            and result.buses[key].vm_pu > 0
-            and result.buses[key].va_rad is not None
-            for key in live_buses
-        )
-    )
+    buses = {b.id for b in case.buses}
+    observed = set(result.observed_devices or ())
+    if not live <= observed or buses != observed & result.buses.keys():
+        return "reference_observation_scope: device observations do not match the PF island"
+    if any(
+        device_state(d, states) != device_state(d, states | result.states)
+        for d in case.devices
+    ):
+        return "reference_device_states: operating states differ"
+    if not fixed_pf_modes(case, result, states):
+        return "unsupported PF bus mode transition (including PV/PQ or Slack)"
+    if any(
+        result.buses[key].vm_pu is None
+        or result.buses[key].vm_pu <= 0
+        or result.buses[key].va_rad is None
+        for key in buses
+    ):
+        return "reference_voltage: invalid or missing voltage"
+    return reference_control_issue(frame, result, case, states)
+
+
+def _matching_reference(frame, result, case, states, *, reasons=None):
+    issue = _reference_issue(frame, result, case, states)
+    if issue is not None and reasons is not None:
+        reasons.append(issue)
+    return issue is None
 
 
 def power_flow_stages(
-    sample, *, inference=False, physics_only=False, legacy_inputs=False, exclusions=None
+    sample,
+    *,
+    inference=False,
+    physics_only=False,
+    legacy_inputs=False,
+    legacy_slack=False,
+    exclusions=None,
 ):
     if sample.power_flow_origin or not sample.trajectory or not sample.simulation:
         return (sample,)
     frames = sample.trajectory.frames
     views = []
     for index, frame in enumerate(frames):
-        if frame.stage not in PF_STAGES or frame.observed_devices is None:
+        if frame.stage not in PF_STAGES:
             continue
+        key = f"{sample.id}@pf:{index}"
         states = sample.condition.states | frame.states
         case = _scope(sample.case, frame, states)
-        if case is None or operating_topology_issue(case, states):
+        topology_issue = (
+            operating_topology_issue(case, states) if case is not None else None
+        )
+        if case is None or topology_issue:
+            if exclusions is not None:
+                exclusions[key] = (
+                    f"input_topology: {topology_issue}"
+                    if topology_issue
+                    else "input_observation_scope: incomplete observed island"
+                )
             continue
         buses = {}
         for bus in case.buses:
             row = frame.buses[bus.id]
             vm = frame.voltage_setpoints.get(bus.id)
             if (
-                (bus.kind in {"PV", "Slack"} and vm is None)
+                (bus.kind in {"PV", "Slack"} and (vm is None or vm <= 0))
                 or (bus.kind == "Slack" and row.va_rad is None)
                 or (bus.kind == "PQ" and (row.p_mw is None or row.q_mvar is None))
                 or (bus.kind == "PV" and row.p_mw is None)
             ):
+                if exclusions is not None:
+                    exclusions[key] = f"fixed_bus_input: {bus.id}: missing PF input"
                 break
             buses[bus.id] = BusInput(
                 p_mw=row.p_mw if bus.kind in {"PQ", "PV"} else None,
@@ -186,16 +202,13 @@ def power_flow_stages(
             reference = None
             # Inference never reads the outcome, including its convergence or coordinate.
             if not inference:
-                matched = _matching_reference(frame, candidate, case, states)
-                if (
-                    matched
-                    and not fixed_pf_modes(case, candidate, states)
-                    and not legacy_inputs
-                ):
-                    if exclusions is not None:
-                        exclusions[f"{sample.id}@pf:{index}"] = (
-                            "unsupported PF bus mode transition (including PV/PQ or Slack)"
-                        )
+                reasons = []
+                matched = _matching_reference(
+                    frame, candidate, case, states, reasons=reasons
+                )
+                if not matched and exclusions is not None:
+                    exclusions[key] = reasons[0]
+                if not matched and reasons[0].startswith("unsupported PF bus mode"):
                     continue
                 if matched:
                     reference = candidate.model_copy(
@@ -213,6 +226,11 @@ def power_flow_stages(
                                     "shunt_admittances",
                                 )
                             },
+                            "static_shunts": tuple(
+                                shunt
+                                for shunt in candidate.static_shunts
+                                if shunt in device_keys
+                            ),
                             "observed_devices": tuple(
                                 sorted(device_keys & set(candidate.observed_devices))
                             ),
@@ -226,7 +244,8 @@ def power_flow_stages(
                     continue
             if not legacy_inputs:
                 condition = pf_exogenous_input(
-                    sample.model_copy(update={"case": case, "condition": condition})
+                    sample.model_copy(update={"case": case, "condition": condition}),
+                    legacy_slack=legacy_slack,
                 ).condition
             identity = pf_fingerprint(case, condition)
             provenance = PowerFlowProvenance(

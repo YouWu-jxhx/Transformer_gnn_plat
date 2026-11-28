@@ -175,6 +175,7 @@ def aggregate_susceptibility(samples, protocol: ExposureProtocol):
             source="gridml:exposure",
             protocol=protocol.id,
             denominator=len(trials),
+            denominator_scope="per_branch",
             distribution=protocol.distribution,
             time_axis=protocol.axis,
             window=protocol.window,

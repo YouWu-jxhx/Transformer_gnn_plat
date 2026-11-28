@@ -80,7 +80,9 @@ def test_staged_pf_rejects_pv_switch_and_masks_free_generator_channels():
     snapshot = sample.snapshot
     buses = {
         a.id: snapshot.buses[a.id].model_copy(update={"effective_kind": "Slack"}),
-        b.id: snapshot.buses[b.id].model_copy(update={"effective_kind": "PV"}),
+        b.id: snapshot.buses[b.id].model_copy(
+            update={"effective_kind": "PV", "vm_pu": 1.0}
+        ),
     }
     dispatch = {
         d.id: Power(p_mw=i + 2.0, q_mvar=i + 20.0) for i, d in enumerate(generators)
@@ -95,6 +97,7 @@ def test_staged_pf_rejects_pv_switch_and_masks_free_generator_channels():
             "buses": buses,
             "generators": dispatch,
             "voltage_setpoints": {a.id: 1.0, b.id: 1.0},
+            "generator_voltage_setpoints": {d.id: 1.0 for d in generators},
         }
     )
     reference = frame.model_copy(

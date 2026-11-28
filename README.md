@@ -39,7 +39,7 @@ $datasetVersion = .\scripts\power-ml.ps1 -m gridml ingest --workspace $gridmlWor
 
 - [架构](docs/ARCHITECTURE.md)、[领域数据](docs/DATA_SCHEMA.md)、[模型 API](docs/MODEL_API.md)、[任务 API](docs/TASK_API.md)、[训练 API](docs/TRAINING_API.md)
 - [实验设计](docs/EXPERIMENT_DESIGN.md)、[物理验证](docs/PHYSICS_VALIDATION.md)、[可解释性](docs/INTERPRETABILITY_DESIGN.md)
-- [当前状态](docs/STATUS.md)、[六项科研任务使用指南](docs/RESEARCH_WORKFLOWS.md)、[第二轮正确性验收](docs/RESEARCH_VALIDITY_REPAIR_ROUND2.md)、[首轮验收](docs/RESEARCH_ACCEPTANCE.md)
+- [当前状态](docs/STATUS.md)、[六项科研任务使用指南](docs/RESEARCH_WORKFLOWS.md)、[第三轮有效性验收](docs/RESEARCH_VALIDITY_REPAIR_ROUND3.md)、[第二轮正确性验收](docs/RESEARCH_VALIDITY_REPAIR_ROUND2.md)、[首轮验收](docs/RESEARCH_ACCEPTANCE.md)
 
 内置验收使用解析两母线潮流和离线合成线路/时序数据。模型预测的误差和物理检查独立记录。现实数据下的训练泛化、工业规模性能、外部求解器交叉运行和高级解释性分析需要分项验证。
 

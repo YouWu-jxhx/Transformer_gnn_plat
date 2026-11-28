@@ -21,6 +21,7 @@ from .observations import (
     select_channels,
 )
 from .operating import resolve_operating
+from .task_inputs import solved_bus_control, solved_shunt
 
 NODE_CONTINUOUS = 7
 EDGE_CONTINUOUS = 5
@@ -90,6 +91,7 @@ def static_graph(
     physical: bool = False,
     observation_channels=(),
     solved_input=False,
+    legacy_post_controls=False,
 ) -> Graph:
     case = sample.case
     if frame is not None and frame.time_s < sample.condition.time_s:
@@ -118,6 +120,11 @@ def static_graph(
             else None
         )
         injection = solution if solved_input else condition
+        control = (
+            solved_bus_control(frame, bus)
+            if solved_input and frame is not None and not legacy_post_controls
+            else condition
+        )
         rows.append(
             [
                 bus.base_kv,
@@ -127,8 +134,8 @@ def static_graph(
                 injection.q_mvar / case.base_mva
                 if injection and injection.q_mvar is not None
                 else None,
-                condition.vm_set_pu if condition else None,
-                condition.va_set_rad if condition else None,
+                control.vm_set_pu if control else None,
+                control.va_set_rad if control else None,
                 solution.vm_pu if solution else None,
                 solution.va_rad if solution else None,
             ]
@@ -218,8 +225,23 @@ def static_graph(
             1,
         )
         data.obs_records = [m.model_dump(mode="json") if m else None for m in obs]
+    ratings, known = _masked_columns(
+        [
+            [
+                edge.rate_mva / case.base_mva
+                if edge.rate_mva is not None and state.present
+                else None
+            ]
+            for edge, state in zip(case.branches, branch_availability, strict=True)
+        ],
+        1,
+    )
+    data.rate_pu, data.rate_known = ratings[:, 0], known[:, 0]
     if physical:
-        _physical_features(data, sample, states, frame)
+        data.branch_attr = torch.cat((data.branch_attr, ratings, known), dim=1)
+        _physical_features(
+            data, sample, states, frame, solved_input and not legacy_post_controls
+        )
     if solved_input:
         if frame is None or frame.converged is not True:
             raise ValueError("solved input requires a converged observed frame")
@@ -277,14 +299,22 @@ def static_graph(
     )
 
 
-def _physical_features(data, sample, states, frame):
+def _physical_features(data, sample, states, frame, strict_shunts=False):
     case = sample.case
     generators, shunts = defaultdict(list), defaultdict(list)
     for d in case.generators:
         generators[d.bus].append(d)
     for s in case.shunts:
         if device_state(s, states).in_service:
-            shunts[s.bus].append(frame.shunt_admittances.get(s.id, s) if frame else s)
+            if strict_shunts:
+                value = solved_shunt(frame, s) if frame is not None else None
+                if value is None:
+                    raise ValueError(
+                        f"missing shunt admittance for solved input: {s.id}"
+                    )
+            else:
+                value = frame.shunt_admittances.get(s.id, s) if frame else s
+            shunts[s.bus].append(value)
 
     def aggregate(devices, name):
         values = [getattr(d, name) for d in devices]
@@ -311,20 +341,6 @@ def _physical_features(data, sample, states, frame):
         nodes.append(v if device_state(bus, states).present else [None] * 10)
     values, mask = _masked_columns(nodes, 10)
     data.x = torch.cat((data.x, values, mask), dim=1)
-    rating, known = _masked_columns(
-        [
-            [
-                b.rate_mva / case.base_mva
-                if b.rate_mva is not None and device_state(b, states).present
-                else None
-            ]
-            for b in case.branches
-        ],
-        1,
-    )
-    data.branch_attr = torch.cat((data.branch_attr, rating, known), dim=1)
-    data.rate_pu = rating[:, 0]
-    data.rate_known = known[:, 0]
 
 
 class GridData(Data):
@@ -344,6 +360,7 @@ def heterogeneous_graph(
     physical: bool = False,
     observation_channels=(),
     solved_input=False,
+    legacy_post_controls=False,
 ) -> tuple[HeteroData, dict[str, tuple[str, ...]]]:
     entry = static_graph(
         sample,
@@ -354,6 +371,7 @@ def heterogeneous_graph(
         physical=physical,
         observation_channels=observation_channels,
         solved_input=solved_input,
+        legacy_post_controls=legacy_post_controls,
     )
     graph = HeteroData()
     graph["bus"].x = entry.data.x
@@ -361,9 +379,8 @@ def heterogeneous_graph(
     graph["bus"].present = graph.node_present = entry.data.node_present
     graph.branch_present = entry.data.branch_present
     graph.u = entry.data.u
-    if physical:
-        graph.rate_pu = entry.data.rate_pu
-        graph.rate_known = entry.data.rate_known
+    graph.rate_pu = entry.data.rate_pu
+    graph.rate_known = entry.data.rate_known
     ids = {"bus": entry.order.node_ids, "physical_branch": entry.order.edge_ids}
     bus_index = {key: i for i, key in enumerate(entry.order.node_ids)}
     case, condition = sample.case, sample.condition
@@ -389,6 +406,12 @@ def heterogeneous_graph(
     def pu(value):
         return value / case.base_mva if value is not None else None
 
+    def generator_voltage(gen):
+        if solved_input and not legacy_post_controls:
+            value = frame.generator_voltage_setpoints.get(gen.id)
+            return value if value is not None and value > 0 else None
+        return condition.generator_voltage_setpoints.get(gen.id, gen.vm_set_pu)
+
     def features(kind, device):
         if kind == "generator":
             point = (
@@ -412,8 +435,13 @@ def heterogeneous_graph(
                 else condition.load.get(device.id, device)
             )
             return [pu(point.p_mw), pu(point.q_mvar)] if point else [None, None]
-        admittance = frame.shunt_admittances.get(device.id, device) if frame else device
-        return [admittance.g_pu, admittance.b_pu]
+        if solved_input and not legacy_post_controls:
+            admittance = solved_shunt(frame, device)
+        else:
+            admittance = (
+                frame.shunt_admittances.get(device.id, device) if frame else device
+            )
+        return [admittance.g_pu, admittance.b_pu] if admittance else [None, None]
 
     for kind, devices in devices_by_type.items():
         ids[kind] = tuple(device.id for device in devices)
@@ -441,11 +469,7 @@ def heterogeneous_graph(
             if physical and kind == "generator":
                 gp, valid = _masked_columns(
                     [
-                        [
-                            condition.generator_voltage_setpoints.get(d.id, d.vm_set_pu)
-                            if state.in_service
-                            else None
-                        ]
+                        [generator_voltage(d) if state.in_service else None]
                         for d, state in zip(devices, states, strict=True)
                     ],
                     1,

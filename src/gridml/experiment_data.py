@@ -302,7 +302,9 @@ def window_starts(sample, config, *, inference=False):
     return range(0, last + 1, config.window_stride or (last + 1)) if last >= 0 else ()
 
 
-def model_example(sample, config, *, window_start=0, frame_cache=None):
+def model_example(
+    sample, config, *, window_start=0, frame_cache=None, legacy_post_controls=False
+):
     if config.task == "cascade":
         if (
             sample.trajectory is None
@@ -320,19 +322,28 @@ def model_example(sample, config, *, window_start=0, frame_cache=None):
         )
     solved = config.task == "fault_prediction" and config.fault_post_input == "solved"
     frame = (
-        fault_input_frame(sample, config.fault_context, post_input="solved")
+        fault_input_frame(
+            sample,
+            config.fault_context,
+            post_input="solved",
+            legacy_post_controls=legacy_post_controls,
+        )
         if solved
         else None
     )
     if config.task == "fault_prediction":
         sample = fault_input_view(
-            sample, config.fault_context, post_input=config.fault_post_input
+            sample,
+            config.fault_context,
+            post_input=config.fault_post_input,
+            legacy_post_controls=legacy_post_controls,
         )
     observed = config.task == "fault_identification"
     options = dict(
         physical=config.physical_features or solved,
         frame=frame,
         solved_input=solved,
+        legacy_post_controls=legacy_post_controls,
         observation=(config.observation_variable, config.observation_unit)
         if observed and not config.observation_channels
         else None,
@@ -427,12 +438,26 @@ def _quality_rejection(sample, config):
 
 
 def task_samples(
-    samples, config, *, inference=False, legacy_pf_inputs=False, pf_exclusions=None
+    samples,
+    config,
+    *,
+    inference=False,
+    legacy_pf_inputs=False,
+    legacy_slack=False,
+    pf_exclusions=None,
 ):
     if config.task != "power_flow":
         return tuple(samples)
     if config.pf_mode == "legacy":
-        rows = (power_flow_view(s, use_reference=not inference) for s in samples)
+        rows = (
+            power_flow_view(
+                s,
+                use_reference=not inference,
+                exclusions=pf_exclusions,
+                legacy_controls=legacy_pf_inputs or legacy_slack,
+            )
+            for s in samples
+        )
     else:
         rows = (
             view
@@ -441,12 +466,16 @@ def task_samples(
                 sample,
                 inference=inference,
                 legacy_inputs=legacy_pf_inputs,
+                legacy_slack=legacy_slack,
                 exclusions=pf_exclusions,
                 physics_only=config.physics is not None
                 and not config.physics.supervised,
             )
         )
-    return tuple(s if legacy_pf_inputs else pf_exogenous_input(s) for s in rows)
+    return tuple(
+        s if legacy_pf_inputs else pf_exogenous_input(s, legacy_slack=legacy_slack)
+        for s in rows
+    )
 
 
 def prepare(samples, config, *, diagnostics=None):
@@ -576,7 +605,7 @@ def prepare(samples, config, *, diagnostics=None):
                 generator_targets=bool(
                     config.pf_objective and config.pf_objective.generators
                 ),
-                derive_loading=config.pf_objective is not None,
+                derive_loading=True,
                 risk=risk,
             )
             key = (sample.id, start)

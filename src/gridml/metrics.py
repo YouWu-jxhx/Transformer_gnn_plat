@@ -6,19 +6,28 @@ import numpy as np
 from scipy.stats import rankdata
 
 
-def regression(truth, prediction) -> dict:
+def regression(truth, prediction, *, weights=None) -> dict:
     y = np.asarray(truth, dtype=float).reshape(-1)
     p = np.asarray(prediction, dtype=float).reshape(-1)
     if not len(y):
         return {"n": 0}
     error = p - y
-    sse = np.square(error).sum()
-    sst = np.square(y - y.mean()).sum()
+    weight = (
+        np.asarray(weights, dtype=float).reshape(-1) if weights is not None else None
+    )
+    if weight is not None and (
+        weight.shape != y.shape or not np.isfinite(weight).all() or (weight <= 0).any()
+    ):
+        raise ValueError(
+            "regression weights must be finite and positive and match the observations"
+        )
+    mse = np.average(np.square(error), weights=weight)
+    variance = np.average(np.square(y - np.average(y, weights=weight)), weights=weight)
     return {
         "n": len(y),
-        "mae": float(np.abs(error).mean()),
-        "rmse": float(np.sqrt(sse / len(y))),
-        "r2": float(1 - sse / sst) if sst > 0 else None,
+        "mae": float(np.average(np.abs(error), weights=weight)),
+        "rmse": float(np.sqrt(mse)),
+        "r2": float(1 - mse / variance) if variance > 0 else None,
     }
 
 

@@ -20,7 +20,7 @@ from .observations import observation_coverage
 from .operating import operating_topology_issue
 from .representations import Standardizer
 from .task_inputs import fault_input_view
-from .tasks import task_for
+from .tasks import FAULT_TARGET_CONTRACT, PF_TARGET_CONTRACT, task_for
 from .training import CHECKPOINT_FORMAT
 
 
@@ -30,6 +30,7 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     if state.get("format") != CHECKPOINT_FORMAT or "optimizer" in state:
         raise ValueError("inference requires the best.pt selection checkpoint")
     context = state["context"]
+    contract = context.get("target_contract")
     config = checkpoint_config(context["config"])
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but unavailable")
@@ -39,6 +40,7 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
         config.horizon,
         pf_objective=config.pf_objective,
         scales=context.get("target_scales"),
+        legacy_pf_outputs=contract != PF_TARGET_CONTRACT,
     )
     model = experiment_model(config, task)
     model.load_state_dict(state["model"])
@@ -51,8 +53,9 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
             samples,
             config,
             inference=True,
-            legacy_pf_inputs=context.get("target_contract")
-            != "fixed_modes_scaled_pf_v2",
+            legacy_pf_inputs=contract
+            not in {PF_TARGET_CONTRACT, "fixed_modes_scaled_pf_v2"},
+            legacy_slack=contract == "fixed_modes_scaled_pf_v2",
         )
         if config.pf_mode == "stages":
             samples = tuple(
@@ -63,7 +66,10 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     elif config.task == "fault_prediction":
         samples = tuple(
             fault_input_view(
-                sample, config.fault_context, post_input=config.fault_post_input
+                sample,
+                config.fault_context,
+                post_input=config.fault_post_input,
+                legacy_post_controls=contract != FAULT_TARGET_CONTRACT,
             )
             for sample in samples
         )
@@ -125,7 +131,14 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
         subset = windows[offset_in : offset_in + config.batch_size]
         examples = [
             normalized_example(
-                model_example(sample, config, window_start=start), normalizer, temporal
+                model_example(
+                    sample,
+                    config,
+                    window_start=start,
+                    legacy_post_controls=contract != FAULT_TARGET_CONTRACT,
+                ),
+                normalizer,
+                temporal,
             )
             for sample, start in subset
         ]

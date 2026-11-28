@@ -12,7 +12,7 @@ from gridml.experiments import run
 from gridml.pf_stages import power_flow_stages
 from gridml.physics import validate_ac
 from gridml.risk import BranchExposure
-from gridml.task_inputs import PF_STAGES, event_quality
+from gridml.task_inputs import PF_STAGES, event_quality, fault_input_frame
 from gridml.tasks import labels_for
 
 
@@ -77,12 +77,27 @@ def main():
     stages = Counter()
     per_episode = {}
     fingerprints = set()
-    rejected_mode = {}
+    pf_rejections = {}
+    post_rejections = {}
+    post_admitted = {}
     residual_max = {}
     pf_inputs = 0
     for sample in episodes:
         pf_inputs += sum(f.stage in PF_STAGES for f in sample.trajectory.frames)
-        candidate = power_flow_stages(sample, exclusions=rejected_mode)
+        candidate = power_flow_stages(sample, exclusions=pf_rejections)
+        try:
+            post = fault_input_frame(sample, "post_contingency", post_input="solved")
+        except ValueError as error:
+            post_rejections[sample.simulation.scenario_id] = str(error)
+        else:
+            post_admitted[sample.simulation.scenario_id] = {
+                "stage": post.stage,
+                "coordinate": post.time_s,
+                "bus_voltage_setpoints": len(post.voltage_setpoints),
+                "generator_voltage_setpoints": len(post.generator_voltage_setpoints),
+                "observed_shunts": len(post.shunt_admittances),
+                "attested_static_shunts": len(post.static_shunts),
+            }
         per_episode[sample.id] = len(candidate)
         for row in candidate:
             origin = row.power_flow_origin
@@ -104,7 +119,22 @@ def main():
         pf_reference_maximum_errors=residual_max,
         pf_input_candidates=pf_inputs,
         pf_excluded_inputs=pf_inputs - sum(stages.values()),
-        pf_unsupported_mode_transitions=rejected_mode,
+        pf_unsupported_mode_transitions={
+            key: value
+            for key, value in pf_rejections.items()
+            if value.startswith("unsupported PF bus mode")
+        },
+        pf_rejections=pf_rejections,
+        pf_rejection_counts=dict(
+            Counter(
+                "unsupported_bus_mode"
+                if value.startswith("unsupported PF bus mode")
+                else value.split(":", 1)[0]
+                for value in pf_rejections.values()
+            )
+        ),
+        post_solved_admitted=post_admitted,
+        post_solved_rejections=post_rejections,
     )
     configs = Path(__file__).resolve().parents[1] / "configs"
     try:

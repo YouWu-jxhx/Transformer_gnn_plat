@@ -23,6 +23,9 @@ from .task_inputs import (
     power_flow_view,
 )
 
+PF_TARGET_CONTRACT = "fixed_controls_physical_pf_v3"
+FAULT_TARGET_CONTRACT = "contingency_solved_controls_v4"
+
 Mode = Literal["regression", "binary", "soft_probability", "sequence", "ranking"]
 
 
@@ -119,6 +122,15 @@ class SupervisedTask:
                     )
                     for i, label in enumerate(self.fields[name].channels)
                 }
+            if mode == "soft_probability" and target.weight is not None:
+                valid = target.mask
+                weights = target.weight[valid].detach().cpu().numpy()
+                report["exposure_weighted_regression"] = metrics.regression(
+                    target.values[valid].detach().cpu().numpy(),
+                    prediction[valid].detach().cpu().numpy(),
+                    weights=weights,
+                )
+                report["exposure_weight_sum"] = float(weights.sum())
             result[name] = report
         return result
 
@@ -164,9 +176,10 @@ class PowerFlowTask(SupervisedTask):
     physics: PhysicsLossConfig
     objective: PFObjective | None = None
     scales: dict[str, float] | None = None
+    legacy_outputs: bool = False
 
     def decode(self, outputs, graph):
-        if self.objective is None:
+        if self.legacy_outputs and self.objective is None:
             return outputs
         vm, va = outputs["voltage"].unbind(dim=1)
         volts = torch.stack(
@@ -253,6 +266,7 @@ def task_for(
     scales=None,
     pos_weight: float = 1.0,
     focal_gamma: float = 0.0,
+    legacy_pf_outputs: bool = False,
 ) -> SupervisedTask:
     if (
         not math.isfinite(pos_weight)
@@ -281,7 +295,12 @@ def task_for(
             ):
                 raise ValueError("invalid PF channel weight")
         return PowerFlowTask(
-            fields, modes, physics or PhysicsLossConfig(), pf_objective, scales
+            fields,
+            modes,
+            physics or PhysicsLossConfig(),
+            pf_objective,
+            scales,
+            legacy_pf_outputs,
         )
     if name == "cascade":
         if horizon < 1:
@@ -431,11 +450,9 @@ def labels_for(
             raise ValueError(
                 "fault identification labels need an independent reference protocol"
             )
-        if name == "susceptibility" and (
-            not protocol or not protocol.distribution or not protocol.denominator
-        ):
+        if name == "susceptibility" and (not protocol or not protocol.distribution):
             raise ValueError(
-                "susceptibility labels need a disturbance distribution and a positive denominator"
+                "susceptibility labels need a documented disturbance distribution"
             )
         if name == "criticality" and (not protocol or not protocol.consequence):
             raise ValueError(
@@ -591,15 +608,29 @@ def labels_for(
     )
     if name == "susceptibility":
         protocol = sample.label_protocols.get(name)
-        default = protocol.denominator if protocol and protocol.denominator else 1
-        weights = [
-            [
-                sample.exposure_estimates[d.id].trials
-                if d.id in sample.exposure_estimates
-                else default
-            ]
-            for d in sample.case.branches
-        ]
+        uniform = (
+            protocol.denominator
+            if protocol and protocol.denominator_scope == "uniform"
+            else None
+        )
+        weights = []
+        for branch in sample.case.branches:
+            if source.get(branch.id) is None:
+                weights.append(0)
+                continue
+            estimate = sample.exposure_estimates.get(branch.id)
+            if estimate is not None:
+                if uniform is not None and estimate.trials != uniform:
+                    raise ValueError(
+                        f"conflicting uniform exposure denominator for {branch.id}"
+                    )
+                weights.append(estimate.trials)
+            elif uniform is not None:
+                weights.append(uniform)
+            else:
+                raise ValueError(
+                    f"missing exposure denominator for {branch.id}; provide a branch estimate or declare verified uniform exposure"
+                )
         result = Target(
             result.values,
             result.mask,

@@ -3,6 +3,11 @@
 from .domain import BusInput, Power, Sample, device_state
 from .event_inputs import event_kind_issue
 from .operating import operating_topology_issue, resolve_operating
+from .pf_conditions import (
+    fixed_generator_channels,
+    online_generators,
+    reference_control_issue,
+)
 
 PF_STAGES = {"ac_pf_input": "ac_pf", "verification_pf_input": "verification_pf"}
 
@@ -15,28 +20,36 @@ def fixed_pf_modes(case, result, states):
     )
 
 
-def pf_exogenous_input(sample: Sample) -> Sample:
+def pf_exogenous_input(sample: Sample, *, legacy_slack=False) -> Sample:
     """Remove solver guesses/free controls, preserving separate generator schedules."""
     condition = sample.condition
-    bus_modes = {bus.id: bus.kind for bus in sample.case.buses}
+    by_bus = online_generators(sample.case, condition.states)
     dispatch = {}
-    for generator in sample.case.generators:
-        mode = bus_modes[generator.bus]
-        known = condition.dispatch.get(generator.id)
-        if (
-            known
-            and device_state(generator, condition.states).in_service
-            and mode in {"PV", "PQ"}
-        ):
-            dispatch[generator.id] = Power(
-                p_mw=known.p_mw, q_mvar=known.q_mvar if mode == "PQ" else None
-            )
+    for bus in sample.case.buses:
+        for index, generator in enumerate(by_bus[bus.id]):
+            known = condition.dispatch.get(generator.id)
+            fix_p, fix_q = fixed_generator_channels(bus.kind, index)
+            if (
+                known
+                and (fix_p or fix_q)
+                and not (legacy_slack and bus.kind == "Slack")
+            ):
+                dispatch[generator.id] = Power(
+                    p_mw=known.p_mw if fix_p else None,
+                    q_mvar=known.q_mvar if fix_q else None,
+                )
     return sample.model_copy(
         update={"condition": condition.model_copy(update={"dispatch": dispatch})}
     )
 
 
-def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
+def power_flow_view(
+    sample: Sample,
+    *,
+    use_reference: bool = True,
+    exclusions=None,
+    legacy_controls=False,
+) -> Sample:
     """Select the first usable pre-solve input, independently of its outcome."""
     if (
         sample.snapshot is not None
@@ -69,7 +82,7 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
             if bus.id not in active or not row:
                 continue
             vm = frame.voltage_setpoints.get(bus.id)
-            if kind in {"Slack", "PV"} and vm is None:
+            if kind in {"Slack", "PV"} and (vm is None or vm <= 0):
                 break
             equipment[bus.id] = BusInput(
                 p_mw=row.p_mw if kind in {"PV", "PQ"} else None,
@@ -88,13 +101,23 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
                     == (frame.generation, frame.local_depth, frame.graph_parent)
                     and result.observed_devices is not None
                     and active <= set(result.observed_devices)
-                    and frame.shunt_admittances == result.shunt_admittances
                     and all(
                         device_state(d, states)
                         == device_state(d, states | result.states)
                         for d in sample.case.devices
                     )
                 ):
+                    result_case = sample.case.model_copy(update={"buses": tuple(buses)})
+                    if result.converged is True:
+                        issue = reference_control_issue(
+                            frame, result, result_case, states
+                        )
+                        if not fixed_pf_modes(result_case, result, states):
+                            issue = "unsupported PF bus mode transition (including PV/PQ or Slack)"
+                        if issue:
+                            if exclusions is not None:
+                                exclusions[f"{sample.id}@pf:{i}"] = issue
+                            continue
                     reference = result
             condition = sample.condition.model_copy(
                 update={
@@ -102,6 +125,11 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
                     "buses": equipment,
                     "load": frame.loads,
                     "dispatch": frame.generators,
+                    "generator_voltage_setpoints": (
+                        sample.condition.generator_voltage_setpoints
+                        if legacy_controls
+                        else frame.generator_voltage_setpoints
+                    ),
                     "states": states,
                 }
             )
@@ -173,7 +201,25 @@ def event_quality(sample: Sample) -> tuple[str, ...]:
     return tuple(sorted(set(reasons)))
 
 
-def fault_input_frame(sample, context="as_recorded", *, post_input="topology"):
+def solved_shunt(frame, device):
+    return frame.shunt_admittances.get(
+        device.id, device if device.id in frame.static_shunts else None
+    )
+
+
+def solved_bus_control(frame, bus):
+    row = frame.buses.get(bus.id)
+    kind = (row.effective_kind or bus.kind) if row else None
+    vm = frame.voltage_setpoints.get(bus.id)
+    return BusInput(
+        vm_set_pu=vm if kind in {"PV", "Slack"} and vm is not None and vm > 0 else None,
+        va_set_rad=row.va_rad if kind == "Slack" else None,
+    )
+
+
+def fault_input_frame(
+    sample, context="as_recorded", *, post_input="topology", legacy_post_controls=False
+):
     if not sample.trajectory:
         if context != "as_recorded" and sample.groups.get("fault_context") != context:
             raise ValueError(f"no attested operating input for {context}")
@@ -215,6 +261,7 @@ def fault_input_frame(sample, context="as_recorded", *, post_input="topology"):
         e.time_s for e in sample.trajectory.events if e.time_s > initial.time_s
     ]
     next_action = min(event_cutoffs, default=float("inf"))
+    unknown_shunts = set()
     for frame in frames:
         if frame.time_s < initial.time_s:
             continue
@@ -241,6 +288,15 @@ def fault_input_frame(sample, context="as_recorded", *, post_input="topology"):
             if d.id in active
         ):
             continue
+        if not legacy_post_controls:
+            missing = {
+                d.id
+                for d in sample.case.shunts
+                if d.id in active and solved_shunt(frame, d) is None
+            }
+            if missing:
+                unknown_shunts.update(missing)
+                continue
         if all(
             (row := values.get(d.id)) is not None
             and row.p_mw is not None
@@ -253,16 +309,37 @@ def fault_input_frame(sample, context="as_recorded", *, post_input="topology"):
             if d.id in active
         ):
             return frame
-    raise ValueError("no complete solved post-contingency state before the next event")
+    issue = "no complete solved post-contingency state before the next event"
+    if unknown_shunts:
+        issue += "; missing shunt admittance or static attestation: " + ", ".join(
+            sorted(unknown_shunts)
+        )
+    raise ValueError(issue)
 
 
-def fault_input_view(sample, context="as_recorded", *, post_input="topology"):
-    frame = fault_input_frame(sample, context, post_input=post_input)
+def fault_input_view(
+    sample, context="as_recorded", *, post_input="topology", legacy_post_controls=False
+):
+    frame = fault_input_frame(
+        sample,
+        context,
+        post_input=post_input,
+        legacy_post_controls=legacy_post_controls,
+    )
     if frame is None:
         return sample
     updates = {"states": sample.condition.states | frame.states}
     if context != "as_recorded":
         updates["time_s"] = frame.time_s
+    if post_input == "solved" and not legacy_post_controls:
+        updates["buses"] = {
+            bus.id: solved_bus_control(frame, bus) for bus in sample.case.buses
+        }
+        updates["generator_voltage_setpoints"] = {
+            key: value
+            for key, value in frame.generator_voltage_setpoints.items()
+            if value > 0
+        }
     return sample.model_copy(
         update={"condition": sample.condition.model_copy(update=updates)}
     )

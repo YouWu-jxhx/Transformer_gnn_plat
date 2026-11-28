@@ -177,6 +177,7 @@ class GridSnapshot(Record):
     generators: dict[str, Power] = Field(default_factory=dict)
     loads: dict[str, Power] = Field(default_factory=dict)
     shunt_admittances: dict[str, ShuntAdmittance] = Field(default_factory=dict)
+    static_shunts: tuple[NonEmptyStr, ...] = ()
     stage: str | None = None
     generation: int | None = Field(default=None, ge=0)
     local_depth: int | None = Field(default=None, ge=0)
@@ -276,7 +277,8 @@ class Trajectory(Record):
 class LabelProtocol(Record):
     source: NonEmptyStr
     protocol: NonEmptyStr
-    denominator: int | None = Field(default=None, gt=0)
+    denominator: int | None = Field(default=None, gt=0, strict=True)
+    denominator_scope: Literal["uniform", "per_branch"] | None = None
     distribution: str | None = None
     consequence: str | None = None
     fault_context: Literal["pre_contingency", "post_contingency"] | None = None
@@ -285,6 +287,8 @@ class LabelProtocol(Record):
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
+        if self.denominator_scope == "uniform" and self.denominator is None:
+            raise ValueError("uniform exposure needs a positive denominator")
         if (self.time_axis is None) != (self.window is None):
             raise ValueError("label window and time axis must be provided together")
         if self.time_axis == "journal_step" and not self.window.is_integer():
@@ -294,7 +298,7 @@ class LabelProtocol(Record):
 
 class ExposureEstimate(Record):
     failures: int = Field(ge=0)
-    trials: int = Field(gt=0)
+    trials: int = Field(gt=0, strict=True)
     lower: float = Field(ge=0, le=1)
     upper: float = Field(ge=0, le=1)
 
@@ -408,6 +412,7 @@ class Sample(Record):
                     (frame.generators, generators),
                     (frame.loads, loads),
                     (frame.shunt_admittances, shunts),
+                    (frame.static_shunts, shunts),
                     (frame.voltage_setpoints, buses),
                     (frame.generator_voltage_setpoints, generators),
                     (frame.states, devices),

@@ -36,7 +36,7 @@ from .experiment_data import (
 )
 from .experiment_outputs import export_outputs, physics_summary
 from .probe_pipeline import run_probes
-from .tasks import fit_pf_scales, task_for
+from .tasks import FAULT_TARGET_CONTRACT, PF_TARGET_CONTRACT, fit_pf_scales, task_for
 from .training import TrainingEngine, seed_everything
 
 logger = logging.getLogger(__name__)
@@ -179,10 +179,10 @@ def run(
     )
     provenance = environment()
     target_contract = {
-        "power_flow": "fixed_modes_scaled_pf_v2",
+        "power_flow": PF_TARGET_CONTRACT,
         "cascade": "direct_branch_trip_exposure_v3",
-        "fault_prediction": "contingency_branch_trip_exposure_v3",
-        "susceptibility": "exposure_weighted_probability_v3",
+        "fault_prediction": FAULT_TARGET_CONTRACT,
+        "susceptibility": "verified_branch_exposure_v4",
         "criticality": "verified_history_intervention_v2",
     }.get(config.task)
     context = {
