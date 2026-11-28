@@ -13,10 +13,13 @@ from .experiment_data import (
     model_example,
     normalized_example,
     pack_examples,
+    task_samples,
     window_starts,
 )
+from .observations import observation_coverage
+from .operating import operating_topology_issue
 from .representations import Standardizer
-from .task_inputs import fault_input_view, power_flow_view
+from .task_inputs import fault_input_view
 from .tasks import task_for
 from .training import CHECKPOINT_FORMAT
 
@@ -31,7 +34,12 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but unavailable")
     torch.set_num_threads(config.cpu_threads)
-    task = task_for(config.task, config.horizon)
+    task = task_for(
+        config.task,
+        config.horizon,
+        pf_objective=config.pf_objective,
+        scales=context.get("target_scales"),
+    )
     model = experiment_model(config, task)
     model.load_state_dict(state["model"])
     model.to(device).eval()
@@ -39,11 +47,17 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     samples = DatasetStore(workspace).load(version)
     temporal = config.task == "cascade"
     if config.task == "power_flow":
-        samples = tuple(
-            power_flow_view(sample, use_reference=False) for sample in samples
-        )
+        samples = task_samples(samples, config, inference=True)
+        if config.pf_mode == "stages":
+            samples = tuple(
+                s
+                for s in samples
+                if not operating_topology_issue(s.case, s.condition.states)
+            )
     elif config.task == "fault_prediction":
-        samples = tuple(fault_input_view(sample) for sample in samples)
+        samples = tuple(
+            fault_input_view(sample, config.fault_context) for sample in samples
+        )
         if any(
             s.trajectory and s.trajectory.time_axis != config.temporal_axis
             for s in samples
@@ -54,6 +68,21 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     ):
         raise ValueError(
             "fault identification requires a physical observation time axis"
+        )
+    if config.observation_channels and any(
+        c.minimum_coverage for c in config.observation_channels
+    ):
+        samples = tuple(
+            s
+            for s in samples
+            if all(
+                row["meets_minimum"]
+                for row in observation_coverage(
+                    s,
+                    config.observation_channels,
+                    s.condition.time_s + config.observation_seconds,
+                )
+            )
         )
     windows = [
         (sample, start)
@@ -68,9 +97,13 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                 or sample.simulation.states_recorded
             )
             and (
-                not config.minimum_window_coverage
+                not (config.minimum_window_coverage or config.feature_coverage)
                 or window_has_coverage(
-                    sample, start, config.history, config.minimum_window_coverage
+                    sample,
+                    start,
+                    config.history,
+                    config.minimum_window_coverage,
+                    config.feature_coverage,
                 )
             )
         )
@@ -88,7 +121,10 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
             for sample, start in subset
         ]
         packed = pack_examples(examples, config)
-        outputs = model(packed.to(device))
+        packed = packed.to(device)
+        outputs = model(packed)
+        if hasattr(task, "decode"):
+            outputs = task.decode(outputs, packed)
         for field, spec in task.fields.items():
             values = task.probability(field, outputs[field]).cpu()
             offset = 0
@@ -98,6 +134,8 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                     if spec.level == "node"
                     else sample.case.branches
                     if spec.level == "edge"
+                    else sample.case.generators
+                    if spec.level == "generator"
                     else ()
                 )
                 states = sample.condition.states
@@ -112,7 +150,9 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                     else (sample.id,)
                 )
                 axis = (
-                    sample.trajectory.time_axis
+                    sample.power_flow_origin.axis
+                    if sample.power_flow_origin
+                    else sample.trajectory.time_axis
                     if sample.trajectory
                     else config.temporal_axis
                 )
@@ -151,6 +191,15 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                                     "input_start": example.order.input_times[0],
                                 }
                                 if temporal
+                                else {}
+                            ),
+                            **(
+                                {
+                                    "pf_case": sample.power_flow_origin.model_dump(
+                                        exclude={"result_coordinate", "converged"}
+                                    )
+                                }
+                                if sample.power_flow_origin
                                 else {}
                             ),
                             "eligible": eligible,

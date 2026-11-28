@@ -1,0 +1,13 @@
+task: fault_identification
+model: edge_gnn
+strategy: network_case
+observation_seconds: 0.25
+observation_channels:
+  - {level: bus, variable: vm, unit: pu, source: pmu, max_age_s: 0.12}
+  - {level: bus, variable: va, unit: rad, source: pmu, max_age_s: 0.12}
+  - {level: branch, variable: current_magnitude, unit: A, source: pmu, max_age_s: 0.12}
+  - {level: branch, variable: current_angle, unit: rad, source: pmu, max_age_s: 0.12}
+  - {level: branch, variable: active_power, unit: MW, source: scada, max_age_s: 2}
+  - {level: branch, variable: reactive_power, unit: Mvar, source: scada, max_age_s: 2}
+quality_policy: exclude
+description: Source-specific causal PMU and SCADA channels; independent fault reference is required

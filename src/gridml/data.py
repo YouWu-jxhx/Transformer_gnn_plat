@@ -46,11 +46,20 @@ def _digest(value) -> str:
 
 
 def quality(
-    samples: Sequence[Sample], *, history=2, horizon=2, minimum_coverage=0.0
+    samples: Sequence[Sample],
+    *,
+    history=2,
+    horizon=2,
+    minimum_coverage=0.0,
+    feature_coverage=None,
 ) -> dict:
     return {
         **audit_samples(
-            samples, history=history, horizon=horizon, minimum_coverage=minimum_coverage
+            samples,
+            history=history,
+            horizon=horizon,
+            minimum_coverage=minimum_coverage,
+            feature_coverage=feature_coverage,
         ),
         "sample_count": len(samples),
         "case_count": len({s.case.id for s in samples}),

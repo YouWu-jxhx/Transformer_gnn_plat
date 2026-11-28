@@ -1,0 +1,15 @@
+task: cascade
+model: event_temporal
+temporal_spatial: edge_gnn
+event_device_features: true
+strategy: initial_fault
+temporal_axis: journal_step
+history: 8
+horizon: 12
+window_stride: 8
+partial_targets: true
+quality_policy: exclude
+require_recorded_states: true
+epochs: 6
+batch_size: 4
+description: Direct journal-step line-trip forecasts with validation threshold and unique-event evaluation

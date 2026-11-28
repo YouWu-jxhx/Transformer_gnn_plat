@@ -17,3 +17,9 @@ OperatingCondition 只存外生输入。GridSnapshot 单独保存解、净注入
 `GridSnapshot.voltage_setpoints` 保存从已知设备输入取得的 VG，单位为 p.u.。没有该值时保留缺失。`Sample.power_flow_input` 标识派生任务视图的求解前坐标。`label_protocols` 用于预计算监督，包含来源、协议、分母、分布、条件后果和可选窗口。
 
 兼容字段 `EventRecord.time_s` 和 `GridSnapshot.time_s` 在轨迹内记录由 `Trajectory.time_axis` 确定的坐标。使用 `journal_step` 时必须是非负整数，导出到 `journal_step` 而非秒字段。设备覆盖率按在役库存为分母。额定负载率还要求设备有额定容量。未观测、停运和缺席分别计数。
+
+多阶段潮流在 `power_flow_origin` 增加父 Sample/Episode、原工况、输入和返回坐标、阶段、代数、局部深度、图父节点、确认收敛状态和输入指纹。`GridSnapshot.shunt_admittances` 保存该帧独立观测的并联 G/B，单位 p.u.。连续求解时补救前后的电纳可以不同。静态 `Shunt` 保留设备库存和初始参数，派生阶段使用配对前观测的电纳。需要核验旧档案中补救求解阶段的电纳时，请重新导入原始导出。
+
+逐机组 VG 可分别记录在 `Generator.vm_set_pu`、`OperatingCondition.generator_voltage_setpoints` 和 `GridSnapshot.generator_voltage_setpoints`。旧文件中这些字段默认缺失。易感性 `exposure_estimates` 保存每条支路的分子、分母和置信区间，关键性 `criticality_pairs` 保存两个场景 ID、共同前况与结果。两种记录均校验与数值标签一致。
+
+多变量观测配置标明母线或支路、物理单位、传感源、新鲜度和可选的截止点回看偏移。模型读取有效记录、是否存在、质量、年龄和不确定度；实际时间和未过滤的原始值继续保留在 `Measurement` 中。拓扑审计同时报告在运结构、安装结构及稳定设备映射口径。

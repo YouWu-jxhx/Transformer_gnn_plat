@@ -58,6 +58,7 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
                     == (frame.generation, frame.local_depth, frame.graph_parent)
                     and result.observed_devices is not None
                     and active <= set(result.observed_devices)
+                    and frame.shunt_admittances == result.shunt_admittances
                     and all(
                         device_state(d, states)
                         == device_state(d, states | result.states)
@@ -74,7 +75,15 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
                     "states": states,
                 }
             )
-            case = sample.case.model_copy(update={"buses": tuple(buses)})
+            shunts = tuple(
+                d.model_copy(update=frame.shunt_admittances[d.id].model_dump())
+                if d.id in frame.shunt_admittances
+                else d
+                for d in sample.case.shunts
+            )
+            case = sample.case.model_copy(
+                update={"buses": tuple(buses), "shunts": shunts}
+            )
             if operating_topology_issue(case, states):
                 continue
             return sample.model_copy(
@@ -89,10 +98,19 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
 
 
 def event_quality(sample: Sample) -> tuple[str, ...]:
+    unknown = (
+        ["unknown_event_kind"]
+        if sample.trajectory
+        and any(
+            event.kind in {"unknown", "unknown_protection"}
+            for event in sample.trajectory.events
+        )
+        else []
+    )
     if not sample.simulation:
-        return ()
+        return tuple(unknown)
     flags = sample.simulation.quality_flags
-    reasons = [
+    reasons = unknown + [
         flag
         for flag in flags
         if flag
@@ -118,9 +136,31 @@ def event_quality(sample: Sample) -> tuple[str, ...]:
     return tuple(sorted(set(reasons)))
 
 
-def fault_input_view(sample):
+def fault_input_view(sample, context="as_recorded"):
     if not sample.trajectory:
+        if context != "as_recorded" and sample.groups.get("fault_context") != context:
+            raise ValueError(f"no attested operating input for {context}")
         return sample
+    if context != "as_recorded":
+        stage = (
+            "pre_operating_point" if context == "pre_contingency" else "after_initial"
+        )
+        points = [f for f in sample.trajectory.frames if f.stage == stage]
+        if not sample.initial_fault or len(points) != 1:
+            raise ValueError(
+                f"{context} requires the recorded initial disturbance and one {stage} frame"
+            )
+        frame = points[0]
+        return sample.model_copy(
+            update={
+                "condition": sample.condition.model_copy(
+                    update={
+                        "time_s": frame.time_s,
+                        "states": sample.condition.states | frame.states,
+                    }
+                )
+            }
+        )
     frame = next(
         (
             item

@@ -9,11 +9,13 @@ import yaml
 from pydantic import Field, model_validator
 
 from .contracts import Batch, EntityOrder, Target
-from .coverage import window_has_coverage
+from .coverage import COVERAGE_FIELDS, window_has_coverage
 from .dataset_audit import topology_key
 from .domain import Record
 from .interpretability import ProbeSettings
 from .models import build_model
+from .observations import OBSERVATION_WIDTH, ObservationChannel, observation_coverage
+from .pf_stages import pf_fingerprint, power_flow_stages
 from .physics_loss import PhysicsLossConfig, ac_case_input
 from .representations import (
     DYNAMIC_EDGE,
@@ -22,6 +24,8 @@ from .representations import (
     GLOBAL_DIM,
     NODE_DIM,
     OBS_DIM,
+    PHYSICAL_EDGE_DIM,
+    PHYSICAL_NODE_DIM,
     Graph,
     Standardizer,
     batch_graphs,
@@ -37,7 +41,7 @@ from .task_inputs import (
     power_flow_eligibility,
     power_flow_view,
 )
-from .tasks import labels_for
+from .tasks import PFObjective, labels_for
 
 TaskName = Literal[
     "power_flow",
@@ -73,9 +77,14 @@ class ExperimentConfig(Record):
     temporal_axis: Literal["seconds", "journal_step"] = "seconds"
     window_stride: int = Field(default=0, ge=0)
     partial_targets: bool = False
+    pos_weight: float = Field(default=1, gt=0)
+    focal_gamma: float = Field(default=0, ge=0)
     allow_unverified_events: bool = False
     temporal_features: Literal["legacy", "dynamic"] = "dynamic"
     minimum_window_coverage: float = Field(default=0, ge=0, le=1)
+    feature_coverage: dict[str, float] = Field(default_factory=dict)
+    temporal_spatial: Literal["graphsage", "edge_gnn"] = "graphsage"
+    event_device_features: bool = False
     quality_policy: Literal["error", "exclude"] = "error"
     require_recorded_states: bool = False
     device: Literal["cpu", "cuda"] = "cpu"
@@ -90,8 +99,15 @@ class ExperimentConfig(Record):
     observation_variable: str = "vm"
     observation_unit: str = "pu"
     observation_sources: tuple[str, ...] = ()
+    observation_channels: tuple[ObservationChannel, ...] = ()
+    fault_context: Literal["as_recorded", "pre_contingency", "post_contingency"] = (
+        "as_recorded"
+    )
     fault_window_seconds: float | None = Field(default=None, gt=0)
     fault_window_steps: int | None = Field(default=None, gt=0, strict=True)
+    pf_mode: Literal["legacy", "stages"] = "legacy"
+    physical_features: bool = False
+    pf_objective: PFObjective | None = None
     physics: PhysicsLossConfig | None = None
     probes: ProbeSettings | None = None
     description: str = ""
@@ -100,6 +116,17 @@ class ExperimentConfig(Record):
     def check_contract(self):
         if (self.task == "cascade") != (self.model in {"temporal", "event_temporal"}):
             raise ValueError("the standard runner pairs cascade with temporal models")
+        if any(
+            key not in COVERAGE_FIELDS or not 0 <= value <= 1
+            for key, value in self.feature_coverage.items()
+        ):
+            raise ValueError("invalid feature_coverage threshold")
+        if (
+            self.feature_coverage or self.temporal_spatial != "graphsage"
+        ) and self.task != "cascade":
+            raise ValueError("temporal coverage and encoders require cascade")
+        if self.event_device_features and self.model != "event_temporal":
+            raise ValueError("event device features require event_temporal")
         if self.temporal_axis == "journal_step" and (
             self.task not in {"cascade", "fault_prediction"}
             or self.strategy == "temporal"
@@ -107,12 +134,54 @@ class ExperimentConfig(Record):
             raise ValueError(
                 "journal positions support cascade windows but not chronological splits"
             )
+        if self.pf_mode == "stages" and (
+            self.task != "power_flow" or self.strategy == "temporal"
+        ):
+            raise ValueError(
+                "stage PF requires a grouped physical split rather than journal chronology"
+            )
+        if self.pf_objective is not None and (
+            self.task != "power_flow"
+            or not self.physical_features
+            or (self.pf_objective.generators and self.model != "hetero")
+        ):
+            raise ValueError(
+                "PF objective needs physical features; generator outputs require hetero"
+            )
+        if self.physical_features and self.task == "cascade":
+            raise ValueError(
+                "static physical feature layout is separate from cascade temporal features"
+            )
         if self.physics is not None and self.task != "power_flow":
             raise ValueError("the AC physics objective requires the power_flow task")
         if self.model == "transformer" and self.hidden % self.heads:
             raise ValueError("hidden must be divisible by heads")
         if self.amp and self.device != "cuda":
             raise ValueError("amp requires cuda")
+        if (self.pos_weight != 1 or self.focal_gamma != 0) and self.task not in {
+            "cascade",
+            "fault_prediction",
+            "fault_identification",
+        }:
+            raise ValueError(
+                "positive weighting and focal loss require binary event labels"
+            )
+        if self.observation_channels:
+            if self.task != "fault_identification":
+                raise ValueError("observation channels require fault identification")
+            keys = {
+                (c.level, c.variable, c.unit, c.source, c.lookback_s)
+                for c in self.observation_channels
+            }
+            if len(keys) != len(self.observation_channels):
+                raise ValueError("duplicate measurement channel")
+            if self.observation_sources and any(
+                c.source not in self.observation_sources
+                for c in self.observation_channels
+            ):
+                raise ValueError(
+                    "measurement channel source is excluded by observation_sources"
+                )
         if self.task == "fault_identification" and self.observation_seconds is None:
             raise ValueError("identification requires an explicit measurement cutoff")
         if self.task == "fault_prediction":
@@ -130,8 +199,10 @@ class ExperimentConfig(Record):
                 raise ValueError(
                     "fault prediction requires exactly one matching label window"
                 )
-        elif self.fault_window_steps is not None:
-            raise ValueError("fault_window_steps only applies to fault prediction")
+        elif self.fault_window_steps is not None or self.fault_context != "as_recorded":
+            raise ValueError(
+                "fault windows and contingency context require fault prediction"
+            )
         return self
 
 
@@ -156,12 +227,19 @@ def _split_entry(sample, config):
         "network_case": sample.case.id,
         "network_size": str(len(sample.case.buses)),
         "topology": topology_key(sample),
+        "installed_structure": topology_key(sample, installed=True),
     }
     if sample.initial_fault:
         groups["initial_fault"] = sample.initial_fault.id
     groups.setdefault("operating_condition", sample.condition.id)
     groups.setdefault("source_group", f"{sample.origin.source}:{sample.origin.raw_id}")
-    start = sample.condition.time_s
+    if config.task == "power_flow" and "pf_input" not in groups:
+        groups["pf_input"] = pf_fingerprint(sample.case, sample.condition)
+    start = (
+        fault_input_view(sample, config.fault_context).condition.time_s
+        if config.task == "fault_prediction"
+        else sample.condition.time_s
+    )
     cutoff = end = start
     if sample.trajectory:
         groups["episode"] = sample.trajectory.id
@@ -214,12 +292,14 @@ def model_example(sample, config, *, window_start=0, frame_cache=None):
             cache=frame_cache,
         )
     if config.task == "fault_prediction":
-        sample = fault_input_view(sample)
+        sample = fault_input_view(sample, config.fault_context)
     observed = config.task == "fault_identification"
     options = dict(
+        physical=config.physical_features,
         observation=(config.observation_variable, config.observation_unit)
-        if observed
+        if observed and not config.observation_channels
         else None,
+        observation_channels=config.observation_channels,
         cutoff=sample.condition.time_s + config.observation_seconds
         if observed
         else None,
@@ -229,7 +309,15 @@ def model_example(sample, config, *, window_start=0, frame_cache=None):
     )
     if config.model == "hetero":
         data, ids = heterogeneous_graph(sample, **options)
-        return Graph(data, EntityOrder(sample.id, ids["bus"], ids["physical_branch"]))
+        return Graph(
+            data,
+            EntityOrder(
+                sample.id,
+                ids["bus"],
+                ids["physical_branch"],
+                generator_ids=ids["generator"],
+            ),
+        )
     return static_graph(sample, **options)
 
 
@@ -260,13 +348,29 @@ def _quality_rejection(sample, config):
         and sample.trajectory.time_axis != "seconds"
     ):
         return "fault identification requires physical measurement time"
-    if config.task == "fault_identification" and not any(
-        m.quality == "valid"
-        and (m.variable, m.unit)
-        == (config.observation_variable, config.observation_unit)
-        and m.time_s <= sample.condition.time_s + config.observation_seconds
-        and (not config.observation_sources or m.source in config.observation_sources)
-        for m in sample.measurements.records
+    if config.task == "fault_identification" and config.observation_channels:
+        report = observation_coverage(
+            sample,
+            config.observation_channels,
+            sample.condition.time_s + config.observation_seconds,
+        )
+        if not any(row["valid"] for row in report):
+            return "no fresh valid observations in configured channels"
+        if not all(row["meets_minimum"] for row in report):
+            return "configured sensor channel does not meet minimum coverage"
+    if (
+        config.task == "fault_identification"
+        and not config.observation_channels
+        and not any(
+            m.quality == "valid"
+            and (m.variable, m.unit)
+            == (config.observation_variable, config.observation_unit)
+            and m.time_s <= sample.condition.time_s + config.observation_seconds
+            and (
+                not config.observation_sources or m.source in config.observation_sources
+            )
+            for m in sample.measurements.records
+        )
     ):
         return "no independent observed measurements at the cutoff"
     if config.task != "cascade":
@@ -286,10 +390,35 @@ def _quality_rejection(sample, config):
     return None
 
 
+def task_samples(samples, config, *, inference=False):
+    if config.task != "power_flow":
+        return tuple(samples)
+    if config.pf_mode == "legacy":
+        return tuple(power_flow_view(s, use_reference=not inference) for s in samples)
+    return tuple(
+        view
+        for sample in samples
+        for view in power_flow_stages(
+            sample,
+            inference=inference,
+            physics_only=config.physics is not None and not config.physics.supervised,
+        )
+    )
+
+
 def prepare(samples, config, *, diagnostics=None):
     entries = {}
-    if config.task == "power_flow":
-        samples = tuple(power_flow_view(sample) for sample in samples)
+    input_ids = {s.id for s in samples}
+    samples = task_samples(samples, config)
+    represented = {s.id for s in samples} | {
+        s.power_flow_origin.sample_id for s in samples if s.power_flow_origin
+    }
+    absent = {
+        key: "no admissible matched PF stages"
+        for key in sorted(input_ids - represented)
+    }
+    if not samples:
+        raise ValueError("no admissible task samples")
     rejected = {
         sample.id: reason
         for sample in samples
@@ -304,32 +433,59 @@ def prepare(samples, config, *, diagnostics=None):
                         config.task,
                         fault_window_seconds=config.fault_window_seconds,
                         fault_window_steps=config.fault_window_steps,
+                        fault_context=config.fault_context,
                         allow_unverified_events=config.allow_unverified_events,
                     )
                     if not any(t.mask.any().item() for t in target.values()):
                         rejected[sample.id] = "no valid target labels"
                 except ValueError as error:
                     rejected[sample.id] = str(error)
+    rejected.update(absent)
     if rejected and config.quality_policy == "error":
         key, reason = next(iter(rejected.items()))
         raise ValueError(f"{key}: {reason}")
     split_entries = [
         _split_entry(sample, config) for sample in samples if sample.id not in rejected
     ]
+    independent = ("episode", "source_group")
+    if config.task == "power_flow":
+        independent += ("pf_input",)
+        if config.pf_mode == "stages" or any(s.simulation for s in samples):
+            independent += ("operating_condition",)
     split = make_split(
         split_entries,
         config.strategy,
         config.split_seed,
         group_key=config.group_key,
         cutoffs=config.cutoffs,
+        independent=independent,
+        coalesce=config.task in {"power_flow", "cascade"}
+        and config.strategy != "temporal",
     )
     if diagnostics is not None:
         diagnostics.update(
             describe_split(
-                split_entries, split, config.group_key, axis=config.temporal_axis
+                split_entries,
+                split,
+                config.group_key,
+                axis=next(
+                    (s.power_flow_origin.axis for s in samples if s.power_flow_origin),
+                    config.temporal_axis,
+                )
+                if config.pf_mode == "stages"
+                else config.temporal_axis,
             )
         )
         diagnostics["quality_exclusions"] = rejected
+        if config.observation_channels:
+            diagnostics["measurement_coverage"] = {
+                s.id: observation_coverage(
+                    s,
+                    config.observation_channels,
+                    s.condition.time_s + config.observation_seconds,
+                )
+                for s in samples
+            }
     selected = set(split.train + split.validation + split.test)
     temporal = config.task == "cascade"
     physics_enabled = config.physics is not None and any(
@@ -354,10 +510,15 @@ def prepare(samples, config, *, diagnostics=None):
                 horizon=config.horizon,
                 fault_window_seconds=config.fault_window_seconds,
                 fault_window_steps=config.fault_window_steps,
+                fault_context=config.fault_context,
                 allow_unlabeled=unlabeled_allowed,
                 window_start=start,
                 partial=config.partial_targets,
                 allow_unverified_events=config.allow_unverified_events,
+                generator_targets=bool(
+                    config.pf_objective and config.pf_objective.generators
+                ),
+                derive_loading=config.pf_objective is not None,
             )
             key = (sample.id, start)
             if not unlabeled_allowed and not any(
@@ -367,9 +528,13 @@ def prepare(samples, config, *, diagnostics=None):
                 continue
             if (
                 temporal
-                and config.minimum_window_coverage
+                and (config.minimum_window_coverage or config.feature_coverage)
                 and not window_has_coverage(
-                    sample, start, config.history, config.minimum_window_coverage
+                    sample,
+                    start,
+                    config.history,
+                    config.minimum_window_coverage,
+                    config.feature_coverage,
                 )
             ):
                 dropped_windows[f"{sample.id}@{start}"] = (
@@ -462,6 +627,9 @@ def prepare(samples, config, *, diagnostics=None):
                         key: Target(
                             torch.cat([row[key].values for row in targets]),
                             torch.cat([row[key].mask for row in targets]),
+                            torch.cat([row[key].weight for row in targets])
+                            if targets[0][key].weight is not None
+                            else None,
                         )
                         for key in targets[0]
                     },
@@ -498,17 +666,44 @@ def experiment_model(config, task):
             + (2 * DYNAMIC_EDGE if config.temporal_features == "dynamic" else 0),
             hidden=config.hidden,
             horizon=config.horizon,
+            spatial_kind=config.temporal_spatial,
             **(
-                {"extended": config.temporal_features == "dynamic"}
+                {
+                    "extended": config.temporal_features == "dynamic",
+                    "device_features": config.event_device_features,
+                }
                 if config.model == "event_temporal"
                 else {}
             ),
         )
-    dims = NODE_DIM + OBS_DIM if config.task == "fault_identification" else NODE_DIM
+    obs = (
+        OBS_DIM
+        if config.task == "fault_identification" and not config.observation_channels
+        else 0
+    )
+    bus_obs = OBSERVATION_WIDTH * sum(
+        c.level == "bus" for c in config.observation_channels
+    )
+    branch_obs = OBSERVATION_WIDTH * sum(
+        c.level == "branch" for c in config.observation_channels
+    )
+    dims = (
+        NODE_DIM
+        + obs
+        + bus_obs
+        + (PHYSICAL_NODE_DIM if config.physical_features else 0)
+    )
     return build_model(
         config.model,
         node_dim=dims,
-        edge_dim=EDGE_DIM,
+        edge_dim=EDGE_DIM
+        + branch_obs
+        + (PHYSICAL_EDGE_DIM if config.physical_features else 0),
+        **(
+            {"physical": config.physical_features, "observation_width": obs}
+            if config.model == "hetero"
+            else {}
+        ),
         global_dim=GLOBAL_DIM,
         hidden=config.hidden,
         heads=config.heads,

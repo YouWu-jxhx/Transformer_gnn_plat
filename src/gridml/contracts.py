@@ -10,9 +10,14 @@ from torch import Tensor
 class Target:
     values: Tensor
     mask: Tensor
+    weight: Tensor | None = None
 
     def to(self, device):
-        return Target(self.values.to(device), self.mask.to(device))
+        return Target(
+            self.values.to(device),
+            self.mask.to(device),
+            self.weight.to(device) if self.weight is not None else None,
+        )
 
 
 @dataclass(frozen=True)
@@ -31,6 +36,7 @@ class EntityOrder:
     time_axis: str = "seconds"
     episode_id: str | None = None
     window_start: int | None = None
+    generator_ids: tuple[str, ...] = ()
 
     @property
     def window_id(self):

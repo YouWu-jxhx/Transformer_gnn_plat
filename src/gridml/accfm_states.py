@@ -4,7 +4,15 @@ from math import radians
 
 import numpy as np
 
-from .domain import BranchFlow, BusState, EventRecord, GridSnapshot, Power, SwitchState
+from .domain import (
+    BranchFlow,
+    BusState,
+    EventRecord,
+    GridSnapshot,
+    Power,
+    ShuntAdmittance,
+    SwitchState,
+)
 
 IDENTITY = {
     "bus": (0,),
@@ -63,7 +71,8 @@ class Observations:
             zip(MATRIX_NAMES, (case.buses, case.generators, case.branches), strict=True)
         )
         self.load = {item.bus: item.id for item in case.loads}
-        self.shunt = {item.bus: item.id for item in case.shunts}
+        self.shunts = {item.bus: item for item in case.shunts}
+        self.shunt = {key: item.id for key, item in self.shunts.items()}
         self.off = {device.id for device in case.devices if not device.in_service}
         self.dependents = {bus.id: set() for bus in case.buses}
         for branch in case.branches:
@@ -123,7 +132,7 @@ class Observations:
                             (
                                 self.shunt.get(key, key),
                                 "shunt_switch",
-                                key in self.shunt,
+                                key in self.shunt and self.shunts[key].g_pu == 0,
                             )
                         )
                     elif action == "OPF":
@@ -196,8 +205,26 @@ class Observations:
                     if inactive(row[column]):
                         self.mark_off(device.id)
         loads, buses, generators, branches = {}, {}, {}, {}
-        net, vg = {}, {}
+        net, vg, shunt_admittances = {}, {}, {}
+        computed_off = set()
         for bus, row in matched.get("bus", ()):
+            gs, bs = numeric(row[4]), numeric(row[5])
+            if gs is None or bs is None:
+                raise ValueError(
+                    f"invalid AC-CFM shunt admittance at {bus.id}, journal position {seq}"
+                )
+            shunt = self.shunts.get(bus.id)
+            if shunt:
+                shunt_admittances[shunt.id] = ShuntAdmittance(
+                    g_pu=gs / self.case.base_mva, b_pu=bs / self.case.base_mva
+                )
+                if gs == 0 and bs == 0:
+                    # A temporary solve may remove susceptance before the action is committed.
+                    computed_off.add(shunt.id)
+            elif gs or bs:
+                raise ValueError(
+                    f"AC-CFM shunt missing from inventory at {bus.id}, journal position {seq}"
+                )
             loads[self.load[bus.id]] = Power(
                 p_mw=numeric(row[2]), q_mvar=numeric(row[3])
             )
@@ -248,12 +275,21 @@ class Observations:
             generation=journal["generation"] if journal else None,
             local_depth=journal["local_depth"] if journal else None,
             graph_parent=journal["graph_parent"] if journal else None,
-            states={key: SwitchState(in_service=False) for key in sorted(self.off)},
+            states={
+                key: SwitchState(in_service=False)
+                for key in sorted(self.off | computed_off)
+            },
             observed_devices=tuple(sorted(observed)),
             buses=buses,
             branches=branches,
             generators=generators,
             loads=loads,
+            shunt_admittances=shunt_admittances,
+            generator_voltage_setpoints={
+                d.id: float(row[5])
+                for d, row in matched.get("gen", ())
+                if row[7] > 0 and np.isfinite(row[5]) and row[5] > 0
+            },
             voltage_setpoints={
                 bus: next(iter(values))
                 for bus, values in vg.items()

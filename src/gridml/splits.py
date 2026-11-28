@@ -16,6 +16,7 @@ Strategy = Literal[
     "initial_fault",
     "operating_condition",
     "topology",
+    "installed_structure",
     "network_case",
     "network_size",
     "temporal",
@@ -89,6 +90,7 @@ def make_split(
     group_key: str | None = None,
     cutoffs: tuple[float, float] | None = None,
     independent: tuple[str, ...] = ("episode", "source_group"),
+    coalesce: bool = False,
 ) -> Split:
     dropped = []
     if strategy == "temporal":
@@ -131,6 +133,33 @@ def make_split(
             if value is None:
                 raise ValueError(f"sample {entry.id!r} lacks {key!r} membership")
             groups[value].append(entry.id)
+        if coalesce:
+            parent = {sample.id: sample.id for sample in entries}
+
+            def root(sample_id):
+                while parent[sample_id] != sample_id:
+                    sample_id = parent[sample_id]
+                return sample_id
+
+            owners = {}
+            factors = (*independent, key) if key else independent
+            for entry in sorted(entries, key=lambda sample: sample.id):
+                for factor in factors:
+                    value = entry.groups.get(factor)
+                    if value is not None:
+                        other = owners.setdefault((factor, value), entry.id)
+                        a, b = root(other), root(entry.id)
+                        if a != b:
+                            parent[max(a, b)] = min(a, b)
+            components = defaultdict(list)
+            for entry in sorted(entries, key=lambda sample: sample.id):
+                components[root(entry.id)].append(entry)
+            groups = {
+                min(row.groups[key] if key else row.id for row in component): [
+                    row.id for row in component
+                ]
+                for component in components.values()
+            }
         keys = sorted(groups)
         if len(keys) < 3:
             raise ValueError("need at least three independent groups or samples")
@@ -177,11 +206,13 @@ def describe_split(entries, split, group_key=None, *, axis="seconds"):
     factors = (
         "network_case",
         "topology",
+        "installed_structure",
         "network_size",
         "operating_condition",
         "initial_fault",
         "episode",
         "source_group",
+        "pf_input",
     )
     if group_key and group_key not in factors:
         factors += (group_key,)

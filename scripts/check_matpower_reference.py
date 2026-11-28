@@ -12,7 +12,7 @@ from scipy.io import loadmat, savemat
 from gridml.data import write_json
 from gridml.domain import BranchFlow, BusState, GridSnapshot, Power
 from gridml.fixtures import two_bus
-from gridml.physics import compare_solver
+from gridml.physics import SolverTolerances, solver_report
 
 
 def _quoted(path):
@@ -84,18 +84,24 @@ def main():
                 },
             )
 
-    rows = [
-        {
-            "sample_id": s.id,
-            "checks": [
-                asdict(c)
-                for c in compare_solver(
-                    s.case, s.condition, s.snapshot, MatpowerResult(row), tolerance=1e-6
-                )
-            ],
-        }
-        for s, row in zip(samples, raw["results"], strict=True)
-    ]
+    rows = []
+    for sample, row in zip(samples, raw["results"], strict=True):
+        checks, errors = solver_report(
+            sample.case,
+            sample.condition,
+            sample.snapshot,
+            MatpowerResult(row),
+            tolerances=SolverTolerances(
+                vm_pu=1e-8, va_rad=1e-8, p_mw=1e-6, q_mvar=1e-6
+            ),
+        )
+        rows.append(
+            {
+                "sample_id": sample.id,
+                "checks": [asdict(c) for c in checks],
+                "errors": errors,
+            }
+        )
     write_json(
         out / "comparison.json", {"solver": raw["solver_version"], "samples": rows}
     )

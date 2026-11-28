@@ -1,6 +1,7 @@
 """Index historical events against the same physical entities used by PyG batches."""
 
 from bisect import bisect_left
+from collections import defaultdict
 from dataclasses import dataclass, fields
 
 import torch
@@ -36,6 +37,7 @@ SOURCE_KINDS = (
     "ISLAND_DEENERGIZED",
 )
 PARAMETERS = ("load_before_mw", "load_after_mw", "load_mw", "generation", "local_depth")
+DEVICE_FEATURE_WIDTH = 10
 ALIASES = {"line_trip": "branch_trip", "gen_trip": "generator_trip"}
 
 
@@ -44,6 +46,7 @@ class EventDevice:
     kind: str
     nodes: tuple[int, ...]
     branch: int | None = None
+    physical: tuple[float, ...] = (0.0,) * DEVICE_FEATURE_WIDTH
 
 
 def event_devices(case: GridCase) -> dict[str, EventDevice]:
@@ -64,9 +67,27 @@ def event_devices(case: GridCase) -> dict[str, EventDevice]:
         ("load", case.loads),
         ("shunt", case.shunts),
     ):
-        devices.update(
-            {device.id: EventDevice(kind, (nodes[device.bus],)) for device in rows}
-        )
+        groups = defaultdict(list)
+        for device in rows:
+            groups[device.bus].append(device)
+        fields = {
+            "generator": ("pmin_mw", "pmax_mw", "qmin_mvar", "qmax_mvar"),
+            "load": ("p_mw", "q_mvar"),
+            "shunt": ("g_pu", "b_pu"),
+        }[kind]
+        for bus, appliances in groups.items():
+            for index, item in enumerate(sorted(appliances, key=lambda row: row.id)):
+                values = [getattr(item, key) for key in fields] + [None] * (
+                    4 - len(fields)
+                )
+                scale = case.base_mva if kind in {"load", "generator"} else 1.0
+                physical = (
+                    index / len(appliances),
+                    float(len(appliances)),
+                    *(v / scale if v is not None else 0.0 for v in values),
+                    *(float(v is not None) for v in values),
+                )
+                devices[item.id] = EventDevice(kind, (nodes[bus],), physical=physical)
     return devices
 
 
@@ -84,6 +105,7 @@ class EventBatch:
     parameters: Tensor
     parameter_mask: Tensor
     axis: Tensor
+    device_features: Tensor
     records: tuple[tuple[EventRecord, ...], ...]
 
     def to(self, device):
@@ -96,7 +118,7 @@ class EventBatch:
 def index_history_events(histories) -> EventBatch:
     types, devices, times, offsets, frames, samples = [], [], [], [], [], []
     node_events, branch_events, records = [], [], []
-    sources, numeric, masks, axes = [], [], [], []
+    sources, numeric, masks, axes, equipment = [], [], [], [], []
     node_offset = branch_offset = 0
     for sample, history in enumerate(histories):
         frame_times = history.order.input_times
@@ -120,6 +142,7 @@ def index_history_events(histories) -> EventBatch:
             name = ALIASES.get(event.kind, event.kind)
             types.append(EVENT_KINDS.index(name) if name in EVENT_KINDS else 0)
             devices.append(DEVICE_KINDS.index(device.kind))
+            equipment.append(device.physical)
             source = (event.source_kind or "").upper()
             sources.append(SOURCE_KINDS.index(source) if source in SOURCE_KINDS else 0)
             numeric.append([event.parameters.get(key, 0.0) for key in PARAMETERS])
@@ -147,5 +170,6 @@ def index_history_events(histories) -> EventBatch:
         torch.tensor(numeric, dtype=torch.float64).reshape(-1, len(PARAMETERS)),
         torch.tensor(masks, dtype=torch.bool).reshape(-1, len(PARAMETERS)),
         torch.tensor(axes, dtype=torch.long),
+        torch.tensor(equipment, dtype=torch.float32).reshape(-1, DEVICE_FEATURE_WIDTH),
         tuple(records),
     )

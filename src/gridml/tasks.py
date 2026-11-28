@@ -1,15 +1,18 @@
 """Task-specific target construction, loss, and metrics."""
 
+import math
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from typing import Literal
 
 import torch
+from pydantic import Field
 from torch import Tensor
 from torch.nn import functional as F
 
 from . import metrics
 from .contracts import FieldSpec, Target
-from .domain import Sample, device_state
+from .domain import Record, Sample, device_state
 from .physics_loss import PhysicsLossConfig, batch_residual_terms
 from .task_inputs import event_quality, fault_input_view, power_flow_view
 
@@ -20,6 +23,8 @@ Mode = Literal["regression", "binary", "soft_probability", "sequence", "ranking"
 class SupervisedTask:
     fields: dict[str, FieldSpec]
     modes: dict[str, Mode]
+    pos_weight: float = dc_field(default=1.0, kw_only=True)
+    focal_gamma: float = dc_field(default=0.0, kw_only=True)
 
     def _validate(self, outputs, targets):
         if outputs.keys() != self.fields.keys() or targets.keys() != self.fields.keys():
@@ -44,8 +49,12 @@ class SupervisedTask:
                 raise ValueError(f"expected hard binary targets in {name}")
             if mode == "soft_probability" and not ((y >= 0) & (y <= 1)).all():
                 raise ValueError(f"expected probability targets in {name}")
-            if mode == "ranking" and not (y >= 0).all():
-                raise ValueError(f"expected nonnegative consequence targets in {name}")
+            if truth.weight is not None and (
+                truth.weight.shape != truth.values.shape
+                or not torch.isfinite(truth.weight[truth.mask]).all()
+                or not (truth.weight[truth.mask] > 0).all()
+            ):
+                raise ValueError(f"invalid supervision weights in {name}")
 
     def loss(self, outputs: dict[str, Tensor], targets: dict[str, Target]) -> Tensor:
         self._validate(outputs, targets)
@@ -54,11 +63,23 @@ class SupervisedTask:
             if not target.mask.any():
                 continue
             p, y = outputs[name][target.mask], target.values[target.mask]
-            losses.append(
-                F.binary_cross_entropy_with_logits(p, y)
-                if self.modes[name] in {"binary", "sequence", "soft_probability"}
-                else F.mse_loss(p, y)
-            )
+            mode = self.modes[name]
+            if mode in {"binary", "sequence", "soft_probability"}:
+                ce = F.binary_cross_entropy_with_logits(p, y, reduction="none")
+                if mode != "soft_probability":
+                    focal = (
+                        (-torch.expm1(-ce)).pow(self.focal_gamma)
+                        if self.focal_gamma
+                        else 1.0
+                    )
+                    ce = ce * focal * torch.where(y == 1, self.pos_weight, 1.0)
+                if target.weight is not None:
+                    weight = target.weight[target.mask]
+                    losses.append((ce * weight).sum() / weight.sum())
+                else:
+                    losses.append(ce.mean())
+            else:
+                losses.append(F.mse_loss(p, y))
         if not losses:
             raise ValueError("batch has no valid supervision")
         return torch.stack(losses).mean()
@@ -79,7 +100,7 @@ class SupervisedTask:
                     y[mask].detach().cpu().numpy(),
                 )
                 report = evaluate(actual, predicted)
-                if mode in {"soft_probability", "ranking"}:
+                if mode == "soft_probability":
                     report.update(metrics.ranking(actual, predicted))
                 return report
 
@@ -100,9 +121,86 @@ class SupervisedTask:
         return output
 
 
+class PFObjective(Record):
+    generators: bool = False
+    channel_weights: dict[str, float] = Field(default_factory=dict)
+
+
+def fit_pf_scales(batches, fields):
+    rows = {key: [[] for _ in spec.channels] for key, spec in fields.items()}
+    for batch in batches:
+        for key, target in batch.targets.items():
+            for j, parts in enumerate(rows[key]):
+                parts.append(target.values[:, j][target.mask[:, j]].double())
+    scales = {}
+    for key, groups in rows.items():
+        for j, parts in enumerate(groups):
+            values = torch.cat(parts) if parts else torch.empty(0)
+            if values.numel() < 2:
+                deviation = 1.0
+            elif key == "voltage" and j == 1:
+                center = torch.atan2(values.sin().mean(), values.cos().mean())
+                angle = values - center
+                deviation = float(
+                    torch.atan2(angle.sin(), angle.cos()).square().mean().sqrt()
+                )
+            else:
+                deviation = float(values.std(unbiased=False))
+            scales[f"{key}.{fields[key].channels[j]}"] = (
+                deviation if deviation >= 1e-6 else 1.0
+            )
+    return scales
+
+
 @dataclass(frozen=True)
 class PowerFlowTask(SupervisedTask):
     physics: PhysicsLossConfig
+    objective: PFObjective | None = None
+    scales: dict[str, float] | None = None
+
+    def decode(self, outputs, graph):
+        if self.objective is None:
+            return outputs
+        vm, va = outputs["voltage"].unbind(dim=1)
+        volts = torch.stack(
+            (F.softplus(vm) + 1e-6, torch.atan2(va.sin(), va.cos())), dim=1
+        )
+        flow = outputs["flow"]
+        ends = torch.linalg.vector_norm(flow.reshape(-1, 2, 2), dim=2).max(dim=1).values
+        denom = torch.where(graph.rate_known, graph.rate_pu, 1)
+        loading = torch.where(graph.rate_known, ends / denom, 0)
+        return {**outputs, "voltage": volts, "loading": loading[:, None]}
+
+    def channel_losses(self, outputs, targets):
+        if self.objective is None:
+            return {}
+        losses = {}
+        for field, spec in self.fields.items():
+            target = targets[field]
+            for j, channel in enumerate(spec.channels):
+                valid = target.mask[:, j]
+                key = f"{field}.{channel}"
+                error = outputs[field][valid, j] - target.values[valid, j]
+                if field == "voltage" and channel == "va_rad":
+                    error = torch.atan2(error.sin(), error.cos())
+                losses[key] = (
+                    (error / (self.scales or {}).get(key, 1.0)).square().mean()
+                    if error.numel()
+                    else None
+                )
+        return losses
+
+    def metrics(self, outputs, targets):
+        result = super().metrics(outputs, targets)
+        if self.objective is not None:
+            voltage = targets["voltage"]
+            valid = voltage.mask[:, 1]
+            delta = outputs["voltage"][valid, 1] - voltage.values[valid, 1]
+            angle = torch.atan2(delta.sin(), delta.cos()).detach().cpu().numpy()
+            result["voltage"]["by_channel"]["va_rad"] = metrics.regression(
+                angle * 0, angle
+            )
+        return result
 
     @property
     def has_supervision(self):
@@ -117,7 +215,22 @@ class PowerFlowTask(SupervisedTask):
     def loss(self, outputs, targets):
         if not self.has_supervision:
             return outputs["voltage"].sum() * 0
-        return self.physics.supervised * super().loss(outputs, targets)
+        if self.objective is None:
+            return self.physics.supervised * super().loss(outputs, targets)
+        self._validate(outputs, targets)
+        terms = self.channel_losses(outputs, targets)
+        weighted = [
+            (value, self.objective.channel_weights.get(key, 1.0))
+            for key, value in terms.items()
+            if value is not None and self.objective.channel_weights.get(key, 1.0) > 0
+        ]
+        if not weighted:
+            raise ValueError("batch has no positively weighted PF supervision")
+        return (
+            self.physics.supervised
+            * sum(value * weight for value, weight in weighted)
+            / sum(weight for _, weight in weighted)
+        )
 
     def auxiliary_terms(self, outputs, context):
         return (
@@ -128,20 +241,46 @@ class PowerFlowTask(SupervisedTask):
 
 
 def task_for(
-    name: str, horizon: int = 2, *, physics: PhysicsLossConfig | None = None
+    name: str,
+    horizon: int = 2,
+    *,
+    physics: PhysicsLossConfig | None = None,
+    pf_objective: PFObjective | None = None,
+    scales=None,
+    pos_weight: float = 1.0,
+    focal_gamma: float = 0.0,
 ) -> SupervisedTask:
+    if (
+        not math.isfinite(pos_weight)
+        or pos_weight <= 0
+        or not math.isfinite(focal_gamma)
+        or focal_gamma < 0
+    ):
+        raise ValueError("invalid binary loss weights")
     if name == "power_flow":
         fields = {
             "voltage": FieldSpec("node", ("vm_pu", "va_rad")),
             "flow": FieldSpec("edge", ("pf_pu", "qf_pu", "pt_pu", "qt_pu")),
             "loading": FieldSpec("edge", ("loading_fraction",)),
         }
+        if pf_objective and pf_objective.generators:
+            fields["generation"] = FieldSpec("generator", ("pg_pu", "qg_pu"))
         modes = dict.fromkeys(fields, "regression")
-        return (
-            PowerFlowTask(fields, modes, physics)
-            if physics is not None
-            else SupervisedTask(fields, modes)
-        )
+        if pf_objective:
+            known = {
+                f"{key}.{channel}"
+                for key, spec in fields.items()
+                for channel in spec.channels
+            }
+            if any(
+                k not in known or v < 0 for k, v in pf_objective.channel_weights.items()
+            ):
+                raise ValueError("invalid PF channel weight")
+        if physics is not None or pf_objective is not None:
+            return PowerFlowTask(
+                fields, modes, physics or PhysicsLossConfig(), pf_objective, scales
+            )
+        return SupervisedTask(fields, modes)
     if name == "cascade":
         if horizon < 1:
             raise ValueError("cascade horizon must be positive")
@@ -150,7 +289,12 @@ def task_for(
                 "edge", tuple(f"step_{i}" for i in range(1, horizon + 1))
             )
         }
-        return SupervisedTask(fields, {"events": "sequence"})
+        return SupervisedTask(
+            fields,
+            {"events": "sequence"},
+            pos_weight=pos_weight,
+            focal_gamma=focal_gamma,
+        )
     modes = {
         "fault_prediction": "binary",
         "fault_identification": "binary",
@@ -159,7 +303,12 @@ def task_for(
     }
     if name not in modes:
         raise ValueError(f"unknown task {name}")
-    return SupervisedTask({name: FieldSpec("edge", (name,))}, {name: modes[name]})
+    return SupervisedTask(
+        {name: FieldSpec("edge", (name,))},
+        {name: modes[name]},
+        pos_weight=pos_weight,
+        focal_gamma=focal_gamma,
+    )
 
 
 def make_target(rows, width: int) -> Target:
@@ -181,9 +330,14 @@ def labels_for(
     fault_window_seconds: float | None = None,
     allow_unlabeled: bool = False,
     fault_window_steps: int | None = None,
+    fault_context: Literal[
+        "as_recorded", "pre_contingency", "post_contingency"
+    ] = "as_recorded",
     window_start: int = 0,
     partial: bool = False,
     allow_unverified_events: bool = False,
+    generator_targets: bool = False,
+    derive_loading: bool = False,
 ) -> dict[str, Target]:
     if name == "power_flow":
         sample = power_flow_view(sample)
@@ -199,11 +353,47 @@ def labels_for(
                 "voltage": make_target([(None, None)] * len(sample.case.buses), 2),
                 "flow": make_target([(None,) * 4] * len(sample.case.branches), 4),
                 "loading": make_target([(None,)] * len(sample.case.branches), 1),
+                **(
+                    {
+                        "generation": make_target(
+                            [(None, None)] * len(sample.case.generators), 2
+                        )
+                    }
+                    if generator_targets
+                    else {}
+                ),
             }
-        return _power_flow_labels(sample)
+        targets = _power_flow_labels(sample, derive_loading=derive_loading)
+        if generator_targets:
+            snapshot = sample.snapshot
+            states = sample.condition.states | snapshot.states
+            rows = []
+            for gen in sample.case.generators:
+                power = (
+                    snapshot.generators.get(gen.id)
+                    if device_state(gen, states).in_service
+                    else None
+                )
+                rows.append(
+                    tuple(
+                        v / sample.case.base_mva if v is not None else None
+                        for v in (power.p_mw, power.q_mvar)
+                    )
+                    if power
+                    else (None, None)
+                )
+            targets["generation"] = make_target(rows, 2)
+        return targets
     quality = event_quality(sample) if name in {"cascade", "fault_prediction"} else ()
     if quality and not allow_unverified_events:
         raise ValueError("unverified event labels: " + ", ".join(quality))
+
+    def at_risk(branch, states, buses):
+        return all(
+            device_state(d, states).in_service
+            for d in (branch, buses[branch.from_bus], buses[branch.to_bus])
+        )
+
     if name == "cascade":
         cutoff = window_start + history - 1
         if (
@@ -219,24 +409,25 @@ def labels_for(
         for event in sample.trajectory.events:
             if event.kind in {"branch_trip", "line_trip"}:
                 trips.setdefault(event.device_id, []).append(event.time_s)
+        buses = {bus.id: bus for bus in sample.case.buses}
+        frame_states = [sample.condition.states | frame.states for frame in frames]
+
         rows = []
         for branch in sample.case.branches:
             row = []
-            eligible = device_state(
-                branch, sample.condition.states | frames[0].states
-            ).in_service
-            for left, right in zip(frames, frames[1:]):
-                online = (
-                    eligible
-                    and device_state(
-                        branch, sample.condition.states | left.states
-                    ).in_service
-                )
+            eligible = at_risk(branch, frame_states[0], buses)
+            for i, (left, right) in enumerate(zip(frames, frames[1:])):
+                online = eligible and at_risk(branch, frame_states[i], buses)
                 hit = any(
                     left.time_s < event <= right.time_s
                     for event in trips.get(branch.id, ())
                 )
-                row.append(float(hit) if online and (hit or not quality) else None)
+                complete_exposure = not quality and at_risk(
+                    branch, frame_states[i + 1], buses
+                )
+                row.append(
+                    float(hit) if online and (hit or complete_exposure) else None
+                )
             rows.append(row + [None] * (horizon - len(row)))
         return {"events": make_target(rows, horizon)}
     task_for(name, horizon)
@@ -288,11 +479,24 @@ def labels_for(
         raise ValueError("choose one fault time axis")
     width = fault_window_seconds if fault_window_steps is None else fault_window_steps
     axis = "seconds" if fault_window_steps is None else "journal_step"
+    if (
+        name == "fault_prediction"
+        and fault_context != "as_recorded"
+        and not sample.trajectory
+        and sample.groups.get("fault_context") != fault_context
+    ):
+        raise ValueError(
+            "explicit contingency context needs a recorded cutoff or an attested operating input"
+        )
     if name == "fault_prediction" and source is not None and not fixture:
         protocol = sample.label_protocols.get(name)
         if (
             protocol is None
             or protocol.time_axis is None
+            or (
+                fault_context != "as_recorded"
+                and protocol.fault_context != fault_context
+            )
             or (
                 width is not None
                 and (protocol.time_axis != axis or protocol.window != width)
@@ -309,7 +513,8 @@ def labels_for(
     ):
         raise ValueError("fault window time axis does not match the trajectory")
     if name == "fault_prediction" and source is None and width is not None:
-        start = sample.condition.time_s
+        observed_input = fault_input_view(sample, fault_context)
+        start = observed_input.condition.time_s
         end = start + width
         trajectory = sample.trajectory
         if (
@@ -328,14 +533,26 @@ def labels_for(
             if event.kind in {"branch_trip", "line_trip"}
             and start < event.time_s <= end
         }
-        states = fault_input_view(sample).condition.states
-        source = {
-            branch.id: float(branch.id in trips)
-            if branch.id in trips or not quality
-            else None
-            for branch in sample.case.branches
-            if device_state(branch, states).in_service
-        }
+        states = observed_input.condition.states
+        excluded = (
+            set(sample.initial_fault.device_ids)
+            if fault_context == "pre_contingency" and sample.initial_fault
+            else set()
+        )
+        bus_map = {bus.id: bus for bus in sample.case.buses}
+        followup = [
+            states | frame.states
+            for frame in trajectory.frames
+            if start < frame.time_s <= end
+        ]
+        source = {}
+        for branch in sample.case.branches:
+            if branch.id in excluded or not at_risk(branch, states, bus_map):
+                continue
+            if branch.id in trips:
+                source[branch.id] = 1.0
+            elif not quality and all(at_risk(branch, row, bus_map) for row in followup):
+                source[branch.id] = 0.0
     if source is None:
         raise ValueError(f"sample {sample.id} has no {name} labels")
     if quality:
@@ -349,16 +566,36 @@ def labels_for(
         raise ValueError(f"{name} labels must be binary")
     if name == "susceptibility" and any(not 0 <= v <= 1 for v in values):
         raise ValueError("susceptibility labels must be probabilities")
-    if name == "criticality" and any(v < 0 for v in values):
-        raise ValueError("criticality labels must be nonnegative")
-    return {
-        name: make_target(
-            [[source.get(branch.id)] for branch in sample.case.branches], 1
+    if name == "criticality" and any(
+        v is not None and v < 0 and key not in sample.criticality_pairs
+        for key, v in source.items()
+    ):
+        raise ValueError(
+            "signed criticality labels require matched intervention evidence"
         )
-    }
+    result = make_target(
+        [[source.get(branch.id)] for branch in sample.case.branches], 1
+    )
+    if name == "susceptibility":
+        protocol = sample.label_protocols.get(name)
+        default = protocol.denominator if protocol and protocol.denominator else 1
+        weights = [
+            [
+                sample.exposure_estimates[d.id].trials
+                if d.id in sample.exposure_estimates
+                else default
+            ]
+            for d in sample.case.branches
+        ]
+        result = Target(
+            result.values,
+            result.mask,
+            torch.tensor(weights, dtype=torch.float32).reshape(-1, 1),
+        )
+    return {name: result}
 
 
-def _power_flow_labels(sample: Sample) -> dict[str, Target]:
+def _power_flow_labels(sample: Sample, *, derive_loading=False) -> dict[str, Target]:
     snapshot = sample.snapshot
     if (
         snapshot is None
@@ -387,9 +624,17 @@ def _power_flow_labels(sample: Sample) -> dict[str, Target]:
                     for value in (end.p_mw, end.q_mvar)
                 )
             )
-            loads.append(
-                (flow.loading_fraction if branch.rate_mva is not None else None,)
-            )
+            loading = flow.loading_fraction if branch.rate_mva is not None else None
+            if derive_loading:
+                physical = [value for end in ends for value in (end.p_mw, end.q_mvar)]
+                loading = (
+                    max(math.hypot(*physical[:2]), math.hypot(*physical[2:]))
+                    / branch.rate_mva
+                    if branch.rate_mva is not None
+                    and all(v is not None for v in physical)
+                    else None
+                )
+            loads.append((loading,))
     return {
         "voltage": make_target(buses, 2),
         "flow": make_target(flows, 4),

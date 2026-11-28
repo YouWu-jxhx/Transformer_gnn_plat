@@ -1,8 +1,10 @@
 # AC 物理验证
 
+潮流阶段首先读取原始观测中的并联 G/B，包括补救求解的临时切换。阶段配对要求输入和结果的电纳相同。
+
 对连接两母线的支路计算复变比 τe^{jθ}、π 型两端导纳和两端电流。支路功率为 baseMVA × V × conj(I)。母线注入包括支路流入功率与并联导纳，按 MW/Mvar 输出。每个在运分岛须明确参考母线。额定 MVA 取两端视在功率的最大值计算负载率。零额定值由 Adapter 转为未声明的额定值。
 
-验证报告保存检查名称、阈值、误差、覆盖数、通过状态及原因，分别检查电压、参考角、P/Q 残差、两端功率、线路容量和带设备 ID 的发电机约束。独立的 Solver 调用接受 Case/Condition，返回参考 Snapshot，并可与同一物理约定下的模型值比较。运行验收采用解析两母线解。外部求解器运行由适配实现单独验证。当前模型只覆盖平衡三相正序稳态，使用指定母线模式，AC OPF 和自动限值切换的求解属于外部数据来源。
+验证报告保存检查名称、阈值、误差、覆盖数、通过状态及原因，分别检查电压、参考角、P/Q 残差、两端功率、线路容量和带设备 ID 的发电机约束。独立的 Solver 调用接受 Case/Condition，返回参考 Snapshot，并可与同一物理约定下的模型值比较。潮流报告按通过、失败、不适用和未评估计数。缺少机组、线流、参考角或其他必要量时，不能算作可行样本。独立 Solver 报告按 VM、VA、MW、Mvar 分别比较并保留逐设备误差。当前模型只覆盖平衡三相正序稳态，使用指定母线模式，AC OPF 和自动限值切换的求解属于外部数据来源。
 
 参考 [MATPOWER 支路导纳实现](https://github.com/MATPOWER/matpower/blob/master/lib/makeYbus.m)。
 
@@ -10,7 +12,7 @@
 
 `physics.weights` 可选 `active_balance`、`reactive_balance`、`terminal_flow`、`voltage_bounds`、`generator_p_bounds`、`generator_q_bounds`、`thermal_bounds`、`loading`、`voltage_setpoint` 及 `reference_angle`。P、Q 和端口流使用同一案例 MVA 基准，电压按标幺值，角用弧度，热约束用最大两端视在功率与额定容量的比值。每项按其有效元素数聚合，停运支路和缺失比较量会屏蔽。计算以原始阻抗和设定值为准，独立于输入标准化。P 平衡使用有计划值的 PQ/PV 母线，Q 平衡使用有计划值的 PQ 母线。
 
-机组约束只在节点负荷及所有在线机组上下限已知时检查母线合计界。模型没有逐机组出力头，也没有自动求解 PV/PQ 切换或 OPF。报告分别列出监督误差、物理残差、可评估样本的物理可行率及可选 Solver 对比。离线核验脚本 `scripts/check_matpower_reference.py` 使用外部 MATPOWER `runpf`，不属于包的运行依赖。
+传统布局在满足相应输入覆盖时检查合计发电量上下界。异构 PF 研究布局支持逐机组 PG/QG、机组限值残差，以及已知负荷时的输出功率平衡。对参考输入施加的约束和模型一致性分别报告。自动 PV/PQ 模式切换和 OPF 由外部数据源提供。离线核验脚本 `scripts/check_matpower_reference.py` 使用外部 MATPOWER `runpf`。
 
 ## 独立多母线基准
 

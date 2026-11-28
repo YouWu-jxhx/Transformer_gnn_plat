@@ -22,7 +22,7 @@ def regression(truth, prediction) -> dict:
     }
 
 
-def binary(truth, probability, bins: int = 10) -> dict:
+def binary(truth, probability, bins: int = 10, *, threshold: float = 0.5) -> dict:
     y = np.asarray(truth, dtype=float).reshape(-1)
     p = np.asarray(probability, dtype=float).reshape(-1)
     if not len(y):
@@ -30,7 +30,9 @@ def binary(truth, probability, bins: int = 10) -> dict:
     if not np.isin(y, [0, 1]).all() or not np.all((p >= 0) & (p <= 1)) or bins < 1:
         raise ValueError("binary metrics require 0/1 labels and probabilities in [0,1]")
     pos = int(y.sum())
-    chosen = p >= 0.5
+    if not 0 <= threshold <= 1:
+        raise ValueError("binary threshold must be in [0,1]")
+    chosen = p >= threshold
     tp = np.sum(y[chosen])
     precision = float(tp / chosen.sum()) if chosen.any() else 0.0
     recall = float(tp / pos) if pos else 0.0
@@ -83,14 +85,16 @@ def binary(truth, probability, bins: int = 10) -> dict:
     }
 
 
-def ranking(truth, prediction) -> dict:
+def ranking(truth, prediction, *, signed: bool = False) -> dict:
     y = np.asarray(truth, dtype=float).reshape(-1)
     p = np.asarray(prediction, dtype=float).reshape(-1)
     k = min(5, len(y))
     if k == 0:
         return {"n": 0}
     if np.any(y < 0):
-        raise ValueError("NDCG targets must be nonnegative")
+        if not signed:
+            raise ValueError("NDCG targets must be nonnegative")
+        y = y - y.min()
     weights = 1 / np.log2(np.arange(k) + 2)
     ideal = float(np.sort(y)[::-1][:k] @ weights)
     order = np.argsort(-p, kind="stable")

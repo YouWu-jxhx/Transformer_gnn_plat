@@ -1,0 +1,11 @@
+task: power_flow
+model: hetero
+strategy: operating_condition
+pf_mode: stages
+physical_features: true
+pf_objective:
+  generators: true
+quality_policy: exclude
+epochs: 12
+batch_size: 4
+description: Strict staged AC power flow with grouped schedules, circular angles and generator targets

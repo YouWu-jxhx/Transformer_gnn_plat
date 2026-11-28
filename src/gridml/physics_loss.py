@@ -52,6 +52,9 @@ class ACCaseInput:
     rating: Tensor
     load: Tensor
     generator_bounds: Tensor
+    generator_bus: Tensor
+    generator_active: Tensor
+    individual_generator_bounds: Tensor
 
     def to(self, device):
         return ACCaseInput(
@@ -151,11 +154,30 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
         ),
         torch.tensor(demand, dtype=torch.float64),
         torch.tensor(g_bounds, dtype=torch.float64),
+        torch.tensor([node_map[d.bus] for d in case.generators], dtype=torch.long),
+        torch.tensor(
+            [device_state(d, states).in_service for d in case.generators],
+            dtype=torch.bool,
+        ),
+        torch.tensor(
+            [
+                [
+                    optional(getattr(d, attr), base)
+                    for attr in ("pmin_mw", "pmax_mw", "qmin_mvar", "qmax_mvar")
+                ]
+                for d in case.generators
+            ],
+            dtype=torch.float64,
+        ).reshape(-1, 4),
     )
 
 
 def ac_residuals(
-    case: ACCaseInput, voltage: Tensor, flow: Tensor, loading: Tensor
+    case: ACCaseInput,
+    voltage: Tensor,
+    flow: Tensor,
+    loading: Tensor,
+    generation: Tensor | None = None,
 ) -> dict[str, Tensor]:
     """Return residual vectors in p.u., radians or loading fraction, masked before arithmetic."""
     vm, va = voltage.double().unbind(dim=1)
@@ -179,16 +201,47 @@ def ac_residuals(
     has_rate = rated.isfinite()
     loading_calc = torch.maximum(sf.abs(), st.abs())[has_rate] / rated[has_rate]
 
+    generated = None
+    if generation is not None:
+        if generation.shape != (len(case.generator_active), 2):
+            raise ValueError("generator outputs are misaligned with the case inputs")
+        generated = torch.zeros_like(injected).index_add(
+            0,
+            case.generator_bus[case.generator_active],
+            generation[case.generator_active].double(),
+        )
+
     def balance(channel):
         reference = case.pq[:, channel]
         mask = active & reference.isfinite()
-        return injected[mask, channel] - reference[mask]
+        scheduled = injected[mask, channel] - reference[mask]
+        if generated is None:
+            return scheduled
+        observed_demand = active & case.load[:, channel].isfinite()
+        device_balance = (
+            injected[observed_demand, channel]
+            + case.load[observed_demand, channel]
+            - generated[observed_demand, channel]
+        )
+        return torch.cat((scheduled, device_balance))
 
     def limits(value, bound):
         low, high = bound.unbind(dim=1)
         return (low - value).relu() + (value - high).relu()
 
     def generator(channel):
+        if generation is not None:
+            bounds = case.individual_generator_bounds[:, 2 * channel : 2 * channel + 2]
+            value = generation[:, channel].double()
+            low, high = bounds.unbind(dim=1)
+            lower = case.generator_active & low.isfinite()
+            upper = case.generator_active & high.isfinite()
+            return torch.cat(
+                (
+                    (low[lower] - value[lower]).relu(),
+                    (value[upper] - high[upper]).relu(),
+                )
+            )
         bounds = case.generator_bounds[:, 2 * channel : 2 * channel + 2]
         pd = case.load[:, channel]
         mask = active & bounds.isfinite().all(dim=1) & pd.isfinite()
@@ -215,23 +268,30 @@ def batch_residual_terms(outputs, cases, weights):
     if not cases:
         raise ValueError("missing AC case inputs for the physics objective")
     terms = defaultdict(list)
-    n = e = 0
+    n = e = g = 0
+    generators = outputs.get("generation")
     for case in cases:
-        nb, ne = len(case.node_active), len(case.edge_active)
+        nb, ne, ng = (
+            len(case.node_active),
+            len(case.edge_active),
+            len(case.generator_active),
+        )
         residuals = ac_residuals(
             case,
             outputs["voltage"][n : n + nb],
             outputs["flow"][e : e + ne],
             outputs["loading"][e : e + ne],
+            generators[g : g + ng] if generators is not None else None,
         )
         for key, value in residuals.items():
             if weights.get(key, 0):
                 terms[key].append((value.square().sum(), value.numel()))
-        n, e = n + nb, e + ne
+        n, e, g = n + nb, e + ne, g + ng
     if (
         n != len(outputs["voltage"])
         or e != len(outputs["flow"])
         or e != len(outputs["loading"])
+        or (generators is not None and g != len(generators))
     ):
         raise ValueError("AC outputs are misaligned with the case inputs")
     return {

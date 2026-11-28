@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import torch
 
+from . import metrics
 from .interpretability import (
     ActivationRecorder,
     LayerProbe,
@@ -76,15 +77,19 @@ def _stack(parts):
     )
 
 
-def run_probes(model, engine, train, test, directory, config):
+def run_probes(model, engine, train, validation, test, directory, config):
     settings = config.probes or default_probes(config.task)
     recorder = ActivationRecorder(model, settings.layers)
     specs = {spec.layer: spec for spec in settings.layers}
-    matrices = {"train": defaultdict(list), "test": defaultdict(list)}
+    matrices = {key: defaultdict(list) for key in ("train", "validation", "test")}
     repr_test = defaultdict(dict)
     model.eval()
     with torch.inference_mode():
-        for partition, batches in (("train", train(0)), ("test", test(0))):
+        for partition, batches in (
+            ("train", train(0)),
+            ("validation", validation(0)),
+            ("test", test(0)),
+        ):
             for batch in batches:
                 start = len(recorder.records)
                 with recorder.capture(
@@ -133,37 +138,61 @@ def run_probes(model, engine, train, test, directory, config):
                             activation, target_masks=target_masks
                         )
     activation_path = directory / "activations.npz"
-    save_activations(activation_path, recorder.records)
-    reloaded = load_activations(activation_path)
-    if len(reloaded) != len(recorder.records) or any(
-        not torch.equal(a.tensor, b.tensor) or a.order != b.order or a.rows != b.rows
-        for a, b in zip(reloaded, recorder.records, strict=True)
-    ):
-        raise ValueError("activation round trip failed")
+    validation_path = directory / "activations-validation.npz"
+    reloaded = []
+    for path, is_validation in ((activation_path, False), (validation_path, True)):
+        rows = [
+            row
+            for row in recorder.records
+            if (row.partition == "validation") == is_validation
+        ]
+        save_activations(path, rows)
+        restored = load_activations(path)
+        if len(restored) != len(rows) or any(
+            not torch.equal(a.tensor, b.tensor)
+            or a.order != b.order
+            or a.rows != b.rows
+            for a, b in zip(restored, rows, strict=True)
+        ):
+            raise ValueError("activation round trip failed")
+        reloaded.extend(restored)
 
     reports = []
     for spec in settings.layers:
         for target in spec.targets:
             key = (spec.layer, target.field, target.channel)
+            if any(not matrices[part][key] for part in matrices):
+                raise ValueError(
+                    f"probe layer {spec.layer} was not observed in every partition"
+                )
             x, y, ids = _stack(matrices["train"][key])
+            xv, yv, validation_ids = _stack(matrices["validation"][key])
             xt, yt, test_ids = _stack(matrices["test"][key])
-            if not ids or not test_ids:
+            if not ids or not validation_ids or not test_ids:
                 reports.append(
                     {
                         "layer": spec.layer,
                         "target": f"{target.field}.{target.channel}",
-                        "status": "no_valid_train_or_test_rows",
+                        "status": "missing_train_validation_or_test_labels",
                     }
                 )
                 continue
+            if (
+                set(ids) & set(validation_ids)
+                or set(ids) & set(test_ids)
+                or set(validation_ids) & set(test_ids)
+            ):
+                raise ValueError("probe partitions share sample IDs")
+            candidates = []
+            measure = "brier" if target.classification else "rmse"
             for width in settings.widths:
-                probe, report = fit_probe(
+                probe, record = fit_probe(
                     x,
                     y,
-                    xt,
-                    yt,
+                    xv,
+                    yv,
                     train_ids=ids,
-                    test_ids=test_ids,
+                    test_ids=validation_ids,
                     layer=spec.layer,
                     target=f"{target.field}.{target.channel}",
                     source=activation_path.name,
@@ -173,9 +202,46 @@ def run_probes(model, engine, train, test, directory, config):
                     epochs=settings.epochs,
                     learning_rate=settings.learning_rate,
                 )
-                weight_path = f"probe-{len(reports)}.pt"
-                torch.save(probe.state_dict(), directory / weight_path)
-                reports.append({**report, "weights": weight_path})
+                candidates.append((probe, record))
+            adequate = not target.classification or len(torch.unique(yv)) == 2
+            winner = min(
+                range(len(candidates)),
+                key=lambda i: (
+                    candidates[i][1]["metrics"][measure] if adequate else 0.0,
+                    settings.widths[i] or 0,
+                ),
+            )
+            reason = (
+                f"minimum_validation_{measure}"
+                if adequate
+                else "simplest_prespecified_validation_single_class"
+            )
+            for i, (probe, record) in enumerate(candidates):
+                validation_score = record.pop("metrics")
+                record.update(
+                    validation_ids=record.pop("test_ids"),
+                    validation_metrics=validation_score,
+                    test_ids=(),
+                    metrics=None,
+                    selected=i == winner,
+                    selection=reason,
+                )
+                if i == winner:
+                    prep = record["preprocessing"]
+                    normalized = (
+                        xt.float() - torch.tensor(prep["center"])
+                    ) / torch.tensor(prep["scale"])
+                    with torch.inference_mode():
+                        output = probe(normalized)
+                        score = (
+                            metrics.binary(yt.numpy(), output.sigmoid().numpy())
+                            if target.classification
+                            else metrics.regression(yt.numpy(), output.numpy())
+                        )
+                    weight_path = f"probe-{len(reports)}.pt"
+                    torch.save(probe.state_dict(), directory / weight_path)
+                    record.update(metrics=score, test_ids=test_ids, weights=weight_path)
+                reports.append(record)
 
     similarities = []
     layers = list(specs)
@@ -203,6 +269,7 @@ def run_probes(model, engine, train, test, directory, config):
     return {
         "layers": layers,
         "activation_count": len(reloaded),
+        "validation_activations": validation_path.name,
         "probes": reports,
         "similarity": similarities,
         "linear_cka": similarities[0]["linear_cka"] if similarities else None,

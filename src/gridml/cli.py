@@ -12,6 +12,13 @@ from .experiment_data import ExperimentConfig, read_config
 from .experiments import compare_runs, environment, run
 from .fixtures import generate
 from .inference import infer
+from .research_labels import (
+    ConsequenceProtocol,
+    ExposureProtocol,
+    InterventionPair,
+    aggregate_susceptibility,
+    paired_criticality,
+)
 
 
 def _parser():
@@ -33,6 +40,13 @@ def _parser():
     inspect.add_argument("--history", type=int)
     inspect.add_argument("--horizon", type=int)
     inspect.add_argument("--minimum-window-coverage", type=float)
+    labels = commands.add_parser("research-labels")
+    labels.add_argument("--workspace", type=Path, required=True)
+    labels.add_argument("--dataset", required=True)
+    labels.add_argument(
+        "--kind", choices=("susceptibility", "criticality"), required=True
+    )
+    labels.add_argument("--protocol", type=Path, required=True)
     for name in ("run", "compare"):
         experiment = commands.add_parser(name)
         experiment.add_argument("--workspace", type=Path, required=True)
@@ -161,6 +175,38 @@ def main(argv=None):
                 json.dumps(
                     {key: value for key, value in manifest.items() if key != "samples"},
                     indent=2,
+                )
+            )
+        elif args.command == "research-labels":
+            store = DatasetStore(args.workspace)
+            source = store.manifest(args.dataset)
+            samples = store.load(args.dataset)
+            spec = json.loads(args.protocol.read_text(encoding="utf-8-sig"))
+            audit = {}
+            if args.kind == "susceptibility":
+                labeled, audit = aggregate_susceptibility(
+                    samples, ExposureProtocol.model_validate(spec)
+                )
+            else:
+                labeled = paired_criticality(
+                    samples,
+                    [InterventionPair.model_validate(p) for p in spec["pairs"]],
+                    ConsequenceProtocol.model_validate(spec["protocol"]),
+                )
+            if not labeled:
+                raise ValueError(
+                    f"protocol produced no eligible labeled samples: {audit}"
+                )
+            print(
+                store.save(
+                    labeled,
+                    raw=source["raw"],
+                    config={
+                        "parent_dataset": args.dataset,
+                        "research_labels": args.kind,
+                        "protocol": spec,
+                        "exclusions": audit,
+                    },
                 )
             )
         elif args.command == "run":

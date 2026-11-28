@@ -20,16 +20,17 @@ from scipy.stats import t as student_t
 
 from . import __version__
 from .data import DatasetStore, quality, write_json
+from .event_evaluation import criticality_report, event_report
 from .experiment_data import (
     ExperimentConfig,
     checkpoint_config,
     experiment_model,
     prepare,
+    task_samples,
 )
 from .experiment_outputs import export_outputs, physics_summary
 from .probe_pipeline import run_probes
-from .task_inputs import power_flow_view
-from .tasks import task_for
+from .tasks import fit_pf_scales, task_for
 from .training import TrainingEngine, seed_everything
 
 logger = logging.getLogger(__name__)
@@ -136,14 +137,25 @@ def run(
         history=config.history,
         horizon=config.horizon,
         minimum_coverage=config.minimum_window_coverage,
+        feature_coverage=config.feature_coverage,
     )
-    if config.task == "power_flow":
-        samples = tuple(power_flow_view(sample) for sample in samples)
     diagnostics = {}
     split, scaler, train, validation, test = prepare(
         samples, config, diagnostics=diagnostics
     )
-    task = task_for(config.task, config.horizon, physics=config.physics)
+    task = task_for(
+        config.task,
+        config.horizon,
+        physics=config.physics,
+        pf_objective=config.pf_objective,
+        pos_weight=config.pos_weight,
+        focal_gamma=config.focal_gamma,
+    )
+    scales = fit_pf_scales(train(0), task.fields) if config.pf_objective else None
+    if scales is not None:
+        from dataclasses import replace
+
+        task = replace(task, scales=scales)
     model = experiment_model(config, task).to(config.device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=config.learning_rate)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=8, gamma=0.55)
@@ -157,13 +169,20 @@ def run(
         max_norm=config.gradient_clip,
     )
     provenance = environment()
+    target_contract = {
+        "cascade": "direct_branch_trip_exposure_v2",
+        "fault_prediction": "contingency_branch_trip_exposure_v2",
+        "susceptibility": "exposure_weighted_probability_v2",
+    }.get(config.task)
     context = {
+        **({"target_contract": target_contract} if target_contract else {}),
         "run_id": run_id,
         "dataset": version,
         "source_sha256": provenance["source_sha256"],
         "config": config.model_dump(mode="json", exclude={"epochs"}),
         "split": split.model_dump(mode="json"),
         "preprocessing": scaler.parameters(),
+        **({"target_scales": scales} if scales is not None else {}),
     }
     resumed_epoch = None
     migrated_source = None
@@ -174,13 +193,9 @@ def run(
             saved = torch.load(checkpoint, map_location="cpu", weights_only=True)[
                 "context"
             ]
-            if (
-                saved["config"].get("task") == "cascade"
-                and "temporal_features" not in saved["config"]
-            ):
+            if saved.get("target_contract") != target_contract:
                 raise ValueError(
-                    "legacy cascade checkpoints can infer, but training labels changed; "
-                    "resume this run on its original source revision"
+                    "training target contract differs; resume at the original source revision or start a new experiment"
                 )
             upgraded = dict(saved)
             upgraded["config"] = checkpoint_config(saved["config"]).model_dump(
@@ -207,8 +222,14 @@ def run(
     )
     engine.use_best()
     test_loss, metrics = engine.evaluate(test(0))
+    selected_samples = {s.id: s for s in task_samples(samples, config)}
     predictions, physics = export_outputs(
-        engine, test, task, {s.id: s for s in samples}, config, solver=solver
+        engine,
+        test,
+        task,
+        selected_samples,
+        config,
+        solver=solver,
     )
     report = {
         **context,
@@ -230,6 +251,20 @@ def run(
         "elapsed_s": time.perf_counter() - started,
         "created_utc": datetime.now(timezone.utc).isoformat(),
     }
+    if config.task == "cascade":
+        validation_rows, _ = export_outputs(
+            engine, validation, task, selected_samples, config
+        )
+        training_rows, _ = export_outputs(
+            engine, train, task, selected_samples, config, labels_only=True
+        )
+        report["cascade_evaluation"] = event_report(
+            predictions, validation_rows, training_rows
+        )
+    if config.task == "criticality":
+        report["criticality_ranking"] = criticality_report(
+            predictions, selected_samples
+        )
     write_json(directory / "training.json", fitted)
     write_json(directory / "predictions.json", predictions)
     if physics:
@@ -240,7 +275,7 @@ def run(
     if probe:
         write_json(
             directory / "probes.json",
-            run_probes(model, engine, train, test, directory, config),
+            run_probes(model, engine, train, validation, test, directory, config),
         )
         report["probes"] = "probes.json"
     write_json(directory / "experiment.json", report)

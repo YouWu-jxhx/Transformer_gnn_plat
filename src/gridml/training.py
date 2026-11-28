@@ -142,6 +142,8 @@ class TrainingEngine:
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=self.device.type, enabled=self.amp):
                 outputs = self.model(inputs)
+                if hasattr(self.task, "decode"):
+                    outputs = self.task.decode(outputs, inputs)
                 primary = self.task.loss(outputs, targets)
                 loss, _ = self._with_auxiliary(
                     primary, self._auxiliary_terms(outputs, batch.context)
@@ -166,12 +168,15 @@ class TrainingEngine:
         for batch in batches:
             inputs = batch_to_device(batch.model_input, self.device)
             outputs = self.model(inputs)
+            if hasattr(self.task, "decode"):
+                outputs = self.task.decode(outputs, inputs)
             yield {key: value.detach().cpu() for key, value in outputs.items()}, batch
 
     def evaluate(self, batches: Iterable[Batch]):
         predicted: dict[str, list[Tensor]] = {}
         values: dict[str, list[Tensor]] = {}
         masks: dict[str, list[Tensor]] = {}
+        weights: dict[str, list[Tensor]] = {}
         totals = {}
         for outputs, batch in self.predict(batches):
             if batch.context is not None:
@@ -185,11 +190,17 @@ class TrainingEngine:
             for key, target in batch.targets.items():
                 values.setdefault(key, []).append(target.values.cpu())
                 masks.setdefault(key, []).append(target.mask.cpu())
+                if target.weight is not None:
+                    weights.setdefault(key, []).append(target.weight.cpu())
         if not predicted:
             raise ValueError("evaluation partition has no batches")
         outputs = {key: torch.cat(parts) for key, parts in predicted.items()}
         targets = {
-            key: Target(torch.cat(parts), torch.cat(masks[key]))
+            key: Target(
+                torch.cat(parts),
+                torch.cat(masks[key]),
+                torch.cat(weights[key]) if key in weights else None,
+            )
             for key, parts in values.items()
         }
         # Some customizable task losses are implemented on the accelerator.
@@ -201,6 +212,13 @@ class TrainingEngine:
             for key, (total, count) in totals.items()
         }
         loss, self.evaluation_terms = self._with_auxiliary(loss, totals)
+        if hasattr(self.task, "channel_losses"):
+            self.evaluation_terms.update(
+                {
+                    key: float(value) if value is not None else None
+                    for key, value in self.task.channel_losses(outputs, targets).items()
+                }
+            )
         return float(loss.detach()), self.task.metrics(outputs, targets)
 
     def fit(

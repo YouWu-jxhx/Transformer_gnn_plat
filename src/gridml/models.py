@@ -14,6 +14,7 @@ from torch_geometric.nn import (
 from torch_geometric.utils import to_dense_batch
 
 from .event_inputs import (
+    DEVICE_FEATURE_WIDTH,
     DEVICE_KINDS,
     EVENT_KINDS,
     PARAMETERS,
@@ -141,11 +142,13 @@ class StaticModel(nn.Module):
 
 
 class TemporalGraphModel(nn.Module):
-    """GraphSAGE per frame and a GRU over time on aligned physical branches."""
+    """Spatial encoding per frame and a GRU over aligned physical branches."""
 
-    def __init__(self, node_dim, edge_dim, hidden, horizon):
+    def __init__(
+        self, node_dim, edge_dim, hidden, horizon, *, spatial_kind="graphsage"
+    ):
         super().__init__()
-        self.spatial = SpatialEncoder(node_dim, edge_dim, hidden, "graphsage")
+        self.spatial = SpatialEncoder(node_dim, edge_dim, hidden, spatial_kind)
         self.edge_embedding = nn.Linear(hidden * 2 + edge_dim + 1, hidden)
         self.temporal = nn.GRUCell(hidden, hidden)
         self.decoder = EntityDecoder(hidden, hidden, horizon)
@@ -175,7 +178,7 @@ class TemporalGraphModel(nn.Module):
 class EventEncoder(nn.Module):
     """Encode typed historical events and preserve one row per source record."""
 
-    def __init__(self, hidden: int, *, extended=True):
+    def __init__(self, hidden: int, *, extended=True, device_features=False):
         super().__init__()
         self.extended = extended
         self.kind = nn.Embedding(len(EVENT_KINDS), hidden)
@@ -186,6 +189,11 @@ class EventEncoder(nn.Module):
             self.axis = nn.Embedding(2, hidden)
             self.position = nn.Linear(1, hidden)
             self.numeric = nn.Linear(2 * len(PARAMETERS), hidden)
+        self.physical = (
+            nn.Linear(DEVICE_FEATURE_WIDTH, hidden, bias=False)
+            if device_features
+            else None
+        )
         self.output = nn.Sequential(nn.LayerNorm(hidden), nn.GELU())
 
     def forward(self, events: EventBatch) -> Tensor:
@@ -211,15 +219,29 @@ class EventEncoder(nn.Module):
                 + self.position(position)
                 + self.numeric(params)
             )
+        if self.physical is not None:
+            features = features + self.physical(events.device_features)
         return self.output(features)
 
 
 class EventTemporalModel(TemporalGraphModel):
     """Fuse event effects on from-bus, to-bus and direct branch with a frame GRU."""
 
-    def __init__(self, node_dim, edge_dim, hidden, horizon, *, extended=True):
-        super().__init__(node_dim, edge_dim, hidden, horizon)
-        self.event_encoder = EventEncoder(hidden, extended=extended)
+    def __init__(
+        self,
+        node_dim,
+        edge_dim,
+        hidden,
+        horizon,
+        *,
+        extended=True,
+        spatial_kind="graphsage",
+        device_features=False,
+    ):
+        super().__init__(node_dim, edge_dim, hidden, horizon, spatial_kind=spatial_kind)
+        self.event_encoder = EventEncoder(
+            hidden, extended=extended, device_features=device_features
+        )
         self.edge_embedding = nn.Linear(hidden * 5 + edge_dim + 1, hidden)
 
     def event_context(self, batch: TemporalBatch) -> tuple[Tensor, ...]:
@@ -249,12 +271,37 @@ class EventTemporalModel(TemporalGraphModel):
 class HeterogeneousModel(nn.Module):
     """Typed equipment messages with canonical-order bus and physical-branch heads."""
 
-    def __init__(self, node_dim, edge_dim, global_dim, hidden, fields, *, heads=4):
+    def __init__(
+        self,
+        node_dim,
+        edge_dim,
+        global_dim,
+        hidden,
+        fields,
+        *,
+        heads=4,
+        physical=False,
+        observation_width=None,
+    ):
         super().__init__()
-        extra = OBS_DIM if node_dim > NODE_DIM else 0
+        extra = (
+            (OBS_DIM if node_dim > NODE_DIM else 0)
+            if observation_width is None
+            else observation_width
+        )
+        if physical and observation_width is None:
+            extra = 0
         dimensions = {
             "bus": node_dim,
-            **{kind: width + extra for kind, width in HETERO_FEATURES.items()},
+            **{
+                kind: (
+                    edge_dim
+                    if kind in {"branch", "transformer"}
+                    else width + (2 if physical and kind == "generator" else 0)
+                )
+                + extra
+                for kind, width in HETERO_FEATURES.items()
+            },
         }
         self.encoders = nn.ModuleDict(
             {kind: nn.Linear(width, hidden) for kind, width in dimensions.items()}
@@ -315,6 +362,7 @@ class HeterogeneousModel(nn.Module):
         features = {
             "node": nodes,
             "edge": edges,
+            "generator": states["generator"],
             "graph": torch.cat((pooled, graph.u), dim=1),
         }
         return {

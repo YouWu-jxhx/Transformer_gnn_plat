@@ -50,10 +50,14 @@ class ProbeSettings(Record):
             raise ValueError(
                 "combine targets on the same layer into a single specification"
             )
-        if not self.widths or any(
-            width is not None and width < 1 for width in self.widths
+        if (
+            not self.widths
+            or len(set(self.widths)) != len(self.widths)
+            or any(width is not None and width < 1 for width in self.widths)
         ):
-            raise ValueError("probe widths must be positive or null for a linear probe")
+            raise ValueError(
+                "probe widths must be distinct and positive or null for a linear probe"
+            )
         return self
 
 
@@ -294,6 +298,7 @@ def load_activations(path: Path) -> list[Activation]:
                     value.get("time_axis", "seconds"),
                     value.get("episode_id"),
                     value.get("window_start"),
+                    tuple(value.get("generator_ids", ())),
                 )
                 for value in item["order"]
             )

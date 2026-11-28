@@ -17,6 +17,7 @@ class Check:
     passed: bool | None
     count: int
     reason: str | None = None
+    applicable: bool = True
 
 
 @dataclass(frozen=True)
@@ -37,8 +38,11 @@ def branch_admittance(branch) -> tuple[complex, complex, complex, complex]:
     return half / abs(tap) ** 2, -y / tap.conjugate(), -y / tap, half
 
 
-def ac_quantities(case, voltage: dict[str, complex], states=None) -> ACState:
+def ac_quantities(
+    case, voltage: dict[str, complex], states=None, *, shunt_admittances=None
+) -> ACState:
     states = states or {}
+    shunt_admittances = shunt_admittances or {}
     active = {bus.id for bus in case.buses if device_state(bus, states).in_service}
     if set(voltage) != active or any(
         abs(v) <= 0 or not math.isfinite(abs(v)) for v in voltage.values()
@@ -65,10 +69,11 @@ def ac_quantities(case, voltage: dict[str, complex], states=None) -> ACState:
         if device_state(shunt, states).in_service:
             if shunt.bus not in active:
                 raise ValueError(f"active shunt {shunt.id} has unavailable terminal")
+            admittance = shunt_admittances.get(shunt.id, shunt)
             injected[shunt.bus] += (
                 abs(voltage[shunt.bus]) ** 2
                 * case.base_mva
-                * complex(shunt.g_pu, -shunt.b_pu)
+                * complex(admittance.g_pu, -admittance.b_pu)
             )
     return ACState(injected, flows)
 
@@ -152,7 +157,7 @@ def validate_ac(
         missing = active - {
             bid
             for bid, point in snapshot.buses.items()
-            if point.vm_pu is not None and point.va_rad is not None
+            if point.vm_pu is not None and point.vm_pu > 0 and point.va_rad is not None
         }
         if missing:
             raise ValueError(f"missing voltage at active buses {sorted(missing)}")
@@ -164,7 +169,9 @@ def validate_ac(
             )
             for bid in active
         }
-        quantities = ac_quantities(case, voltage, states)
+        quantities = ac_quantities(
+            case, voltage, states, shunt_admittances=snapshot.shunt_admittances
+        )
     except ValueError as error:
         return (Check("ac_inputs", 1, 0, False, 1, str(error)),)
     angle_errors, voltage_errors, voltage_setpoint_errors = [], [], []
@@ -210,7 +217,7 @@ def validate_ac(
     for branch in case.branches:
         flow = snapshot.branches.get(branch.id)
         expected = quantities.terminal_mva.get(branch.id, (0j, 0j))
-        if flow:
+        if flow and branch.id in quantities.terminal_mva:
             for terminal, calculated in zip(
                 (flow.from_end, flow.to_end), expected, strict=True
             ):
@@ -226,17 +233,18 @@ def validate_ac(
                     abs(flow.loading_fraction - demand / branch.rate_mva)
                 )
     generator_errors = []
+    generator_expected = 0
     for device in case.generators:
         if not device_state(device, states).in_service:
             continue
         power = snapshot.generators.get(device.id)
-        if power is None:
-            continue
         for value, low, high in (
-            (power.p_mw, device.pmin_mw, device.pmax_mw),
-            (power.q_mvar, device.qmin_mvar, device.qmax_mvar),
+            (power.p_mw if power else None, device.pmin_mw, device.pmax_mw),
+            (power.q_mvar if power else None, device.qmin_mvar, device.qmax_mvar),
         ):
-            if value is not None and (low is not None or high is not None):
+            bounded = low is not None or high is not None
+            generator_expected += bounded
+            if value is not None and bounded:
                 generator_errors.append(
                     max(
                         0,
@@ -244,6 +252,30 @@ def validate_ac(
                         value - high if high is not None else 0,
                     )
                 )
+
+    def covered(name, errors, threshold, expected):
+        check = _check(name, errors, threshold)
+        if not expected:
+            return Check(
+                name,
+                None,
+                threshold,
+                None,
+                len(errors),
+                "constraint does not apply",
+                False,
+            )
+        if len(errors) < expected and check.passed is not False:
+            return Check(
+                name,
+                check.maximum_error,
+                threshold,
+                None,
+                len(errors),
+                f"insufficient coverage: {len(errors)}/{expected}",
+            )
+        return check
+
     return (
         _check(
             "island_reference_count",
@@ -251,23 +283,51 @@ def validate_ac(
             0,
             "each active island requires one reference",
         ),
-        _check("reference_angle_rad", angle_errors, angle_tolerance),
+        covered("reference_angle_rad", angle_errors, angle_tolerance, len(islands)),
         _check("voltage_limits_pu", voltage_errors, voltage_tolerance),
-        _check("voltage_setpoint_pu", voltage_setpoint_errors, voltage_tolerance),
-        _check("active_injection_mw", p_errors, power_tolerance),
-        _check("reactive_injection_mvar", q_errors, power_tolerance),
-        _check("terminal_flow_mw_mvar", flow_errors, power_tolerance),
-        _check("thermal_excess_mva", overloads, power_tolerance),
-        _check("loading_fraction", loading_errors, voltage_tolerance),
-        _check("generator_limits_mw_mvar", generator_errors, power_tolerance),
+        covered(
+            "voltage_setpoint_pu",
+            voltage_setpoint_errors,
+            voltage_tolerance,
+            sum(
+                (snapshot.buses[b.id].effective_kind or b.kind) in {"PV", "Slack"}
+                for b in case.buses
+                if b.id in active
+            ),
+        ),
+        covered("active_injection_mw", p_errors, power_tolerance, len(active)),
+        covered("reactive_injection_mvar", q_errors, power_tolerance, len(active)),
+        covered(
+            "terminal_flow_mw_mvar",
+            flow_errors,
+            power_tolerance,
+            4 * len(quantities.terminal_mva),
+        ),
+        covered("thermal_excess_mva", overloads, power_tolerance, len(overloads)),
+        covered("loading_fraction", loading_errors, voltage_tolerance, len(overloads)),
+        covered(
+            "generator_limits_mw_mvar",
+            generator_errors,
+            power_tolerance,
+            generator_expected,
+        ),
     )
 
 
-def compare_solver(
-    case, condition, predicted, solver: Solver, *, tolerance: float = 1e-3
-):
-    if not math.isfinite(tolerance) or tolerance < 0:
-        raise ValueError("tolerance must be finite and nonnegative")
+@dataclass(frozen=True)
+class SolverTolerances:
+    vm_pu: float = 1e-3
+    va_rad: float = 1e-3
+    p_mw: float = 1e-1
+    q_mvar: float = 1e-1
+
+    def __post_init__(self):
+        if any(not math.isfinite(value) or value < 0 for value in vars(self).values()):
+            raise ValueError("solver tolerances must be finite and nonnegative")
+
+
+def solver_report(case, condition, predicted, solver: Solver, *, tolerances=None):
+    limits = tolerances or SolverTolerances()
     reference = solver.solve(case, condition)
     if reference.converged is not True:
         return (
@@ -279,46 +339,110 @@ def compare_solver(
                 1,
                 "solver did not supply a converged result",
             ),
-        )
-    error_vm, error_va, error_flow = [], [], []
-    expected = sum(
-        value is not None
-        for bus in reference.buses.values()
-        for value in (bus.vm_pu, bus.va_rad)
-    )
-    expected += sum(
-        value is not None
-        for flow in reference.branches.values()
-        for terminal in (flow.from_end, flow.to_end)
-        for value in (terminal.p_mw, terminal.q_mvar)
-    )
-    for bid in reference.buses.keys() & predicted.buses.keys():
-        a, b = predicted.buses[bid], reference.buses[bid]
-        if a.vm_pu is not None and b.vm_pu is not None:
-            error_vm.append(abs(a.vm_pu - b.vm_pu))
-        if a.va_rad is not None and b.va_rad is not None:
-            error_va.append(abs(math.remainder(a.va_rad - b.va_rad, 2 * math.pi)))
-    for eid in reference.branches.keys() & predicted.branches.keys():
-        a, b = predicted.branches[eid], reference.branches[eid]
-        for i, j in ((a.from_end, b.from_end), (a.to_end, b.to_end)):
-            for value, actual in ((i.p_mw, j.p_mw), (i.q_mvar, j.q_mvar)):
-                if value is not None and actual is not None:
-                    error_flow.append(abs(value - actual))
-    missing = expected - len(error_vm) - len(error_va) - len(error_flow)
-    return (
+        ), []
+    states = condition.states | reference.states
+    rows = []
+
+    def record(level, key, terminal, actual, estimate, attributes):
+        for field in attributes:
+            value = getattr(actual, field)
+            if value is None:
+                continue
+            guess = getattr(estimate, field, None)
+            difference = guess - value if guess is not None else None
+            if difference is not None and field == "va_rad":
+                difference = math.remainder(difference, 2 * math.pi)
+            rows.append(
+                {
+                    "entity_level": level,
+                    "entity_id": key,
+                    "terminal": terminal,
+                    "field": field,
+                    "reference": value,
+                    "prediction": guess,
+                    "error": abs(difference) if difference is not None else None,
+                    "threshold": getattr(limits, field),
+                }
+            )
+
+    for bus in case.buses:
+        actual = reference.buses.get(bus.id)
+        if actual is not None and device_state(bus, states).in_service:
+            record(
+                "bus",
+                bus.id,
+                None,
+                actual,
+                predicted.buses.get(bus.id),
+                ("vm_pu", "va_rad"),
+            )
+    for branch in case.branches:
+        actual = reference.branches.get(branch.id)
+        guess = predicted.branches.get(branch.id)
+        if actual is not None and device_state(branch, states).in_service:
+            for terminal in ("from_end", "to_end"):
+                record(
+                    "branch",
+                    branch.id,
+                    terminal,
+                    getattr(actual, terminal),
+                    getattr(guess, terminal, None),
+                    ("p_mw", "q_mvar"),
+                )
+    for generator in case.generators:
+        actual = reference.generators.get(generator.id)
+        if actual is not None and device_state(generator, states).in_service:
+            record(
+                "generator",
+                generator.id,
+                None,
+                actual,
+                predicted.generators.get(generator.id),
+                ("p_mw", "q_mvar"),
+            )
+    missing = sum(row["error"] is None for row in rows)
+    checks = [
         Check(
             "solver_missing_values",
             missing,
             0,
-            missing == 0 if expected else None,
-            expected,
-            "no reference data"
-            if not expected
-            else "missing predicted values"
+            missing == 0 if rows else None,
+            len(rows),
+            "missing predicted values"
             if missing
+            else "no reference data"
+            if not rows
             else None,
-        ),
-        _check("solver_voltage_pu", error_vm, tolerance),
-        _check("solver_angle_rad", error_va, tolerance),
-        _check("solver_terminal_mw_mvar", error_flow, tolerance),
+        )
+    ]
+    for field, name in (
+        ("vm_pu", "solver_voltage_pu"),
+        ("va_rad", "solver_angle_rad"),
+        ("p_mw", "solver_active_mw"),
+        ("q_mvar", "solver_reactive_mvar"),
+    ):
+        checks.append(
+            _check(
+                name,
+                [
+                    row["error"]
+                    for row in rows
+                    if row["field"] == field and row["error"] is not None
+                ],
+                getattr(limits, field),
+            )
+        )
+    return tuple(checks), rows
+
+
+def compare_solver(
+    case, condition, predicted, solver: Solver, *, tolerance=None, tolerances=None
+):
+    if tolerance is not None and tolerances is not None:
+        raise ValueError("choose legacy tolerance or per-variable solver tolerances")
+    limits = (
+        SolverTolerances(tolerance, tolerance, tolerance, tolerance)
+        if tolerance is not None
+        else tolerances
     )
+    return solver_report(case, condition, predicted, solver, tolerances=limits)[0]

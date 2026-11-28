@@ -2,6 +2,18 @@
 
 from .domain import device_state
 
+LEGACY_COVERAGE = ("bus", "branch", "voltage_magnitude", "voltage_angle", "branch_flow")
+COVERAGE_FIELDS = (
+    *LEGACY_COVERAGE,
+    "net_injection",
+    "branch_loading",
+    "generator",
+    "generator_output",
+    "load",
+    "load_demand",
+    "device_state",
+)
+
 
 def frame_coverage(sample, frame):
     states = sample.condition.states | frame.states
@@ -101,9 +113,32 @@ def frame_coverage(sample, frame):
             "load_demand": lambda v: v.p_mw is not None and v.q_mvar is not None,
         },
     )
+    known_states = (
+        (set(frame.states) | scope)
+        if scope is not None
+        else (
+            set(frame.states)
+            | set(frame.buses)
+            | set(frame.branches)
+            | set(frame.generators)
+            | set(frame.loads)
+        )
+    )
+    seen = sum(d.id in known_states for d in sample.case.devices)
+    inventory = len(sample.case.devices)
     return {
         "coordinate": frame.time_s,
-        "coverage": {**bus, **branch, **generator, **load},
+        "coverage": {
+            **bus,
+            **branch,
+            **generator,
+            **load,
+            "device_state": {
+                "observed": seen,
+                "expected": inventory,
+                "fraction": seen / inventory,
+            },
+        },
         "disposition": {
             "bus": bus_states,
             "branch": branch_states,
@@ -113,12 +148,19 @@ def frame_coverage(sample, frame):
     }
 
 
-def window_has_coverage(sample, start, history, minimum):
+def window_has_coverage(sample, start, history, minimum, feature_minima=None):
+    if sample.trajectory is None or start < 0 or history < 1:
+        return False
     frames = sample.trajectory.frames[start : start + history]
+    if len(frames) != history:
+        return False
     reports = [frame_coverage(sample, frame)["coverage"] for frame in frames]
-    for name in ("bus", "branch", "voltage_magnitude", "voltage_angle", "branch_flow"):
+    limits = {**dict.fromkeys(LEGACY_COVERAGE, minimum), **(feature_minima or {})}
+    for name, limit in limits.items():
+        if name not in COVERAGE_FIELDS or not 0 <= limit <= 1:
+            raise ValueError(f"invalid coverage threshold for {name}")
         seen = sum(report[name]["observed"] for report in reports)
         wanted = sum(report[name]["expected"] for report in reports)
-        if wanted and seen < wanted * minimum:
+        if wanted and seen < wanted * limit:
             return False
-    return bool(reports)
+    return True

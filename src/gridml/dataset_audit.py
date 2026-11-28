@@ -10,7 +10,7 @@ from .operating import operating_topology_issue
 from .task_inputs import power_flow_eligibility
 
 
-def topology_key(sample) -> str:
+def mapped_topology_key(sample) -> str:
     """Exact undirected topology over stable bus IDs, preserving parallel multiplicity."""
     case = sample.case
     states = sample.condition.states
@@ -24,11 +24,61 @@ def topology_key(sample) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
+def topology_key(sample, *, installed=False) -> str:
+    """Renumbering-invariant multigraph signature. Unresolved classes are grouped conservatively."""
+    case = sample.case
+    states = sample.condition.states
+    active = {
+        b.id for b in case.buses if installed or device_state(b, states).in_service
+    }
+    adjacent = {key: [] for key in active}
+    for edge in case.branches:
+        if (installed or device_state(edge, states).in_service) and {
+            edge.from_bus,
+            edge.to_bus,
+        } <= active:
+            adjacent[edge.from_bus].append(edge.to_bus)
+            adjacent[edge.to_bus].append(edge.from_bus)
+    labels = {key: str(len(row)) for key, row in adjacent.items()}
+
+    def digest(value):
+        return hashlib.sha256(
+            json.dumps(value, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    profiles = [sorted(Counter(labels.values()).items())]
+    for _ in range(min(len(active), 8)):
+        newer = {
+            key: digest((labels[key], sorted(labels[n] for n in neighbors)))
+            for key, neighbors in adjacent.items()
+        }
+        counts = Counter(newer.values())
+        profiles.append(sorted(counts.items()))
+        if len(counts) == len(profiles[-2]):
+            break
+        labels = newer
+    unseen, components = set(active), []
+    while unseen:
+        stack = [unseen.pop()]
+        size = edges = 0
+        while stack:
+            node = stack.pop()
+            size += 1
+            edges += len(adjacent[node])
+            next_nodes = unseen.intersection(adjacent[node])
+            unseen.difference_update(next_nodes)
+            stack.extend(next_nodes)
+        components.append((size, edges // 2))
+    return digest((sorted(components), profiles))
+
+
 def _counts(counter):
     return dict(sorted(counter.items()))
 
 
-def audit_samples(samples, *, history=2, horizon=2, minimum_coverage=0.0):
+def audit_samples(
+    samples, *, history=2, horizon=2, minimum_coverage=0.0, feature_coverage=None
+):
     if history < 1 or horizon < 1 or not 0 <= minimum_coverage <= 1:
         raise ValueError("quality history and horizon must be positive")
     episodes = Counter(s.trajectory.id for s in samples if s.trajectory)
@@ -93,9 +143,9 @@ def audit_samples(samples, *, history=2, horizon=2, minimum_coverage=0.0):
                     "low_coverage_starts": [
                         start
                         for start in range(length - history + 1)
-                        if minimum_coverage
+                        if (minimum_coverage or feature_coverage)
                         and not window_has_coverage(
-                            sample, start, history, minimum_coverage
+                            sample, start, history, minimum_coverage, feature_coverage
                         )
                     ],
                 }
@@ -168,6 +218,10 @@ def audit_samples(samples, *, history=2, horizon=2, minimum_coverage=0.0):
         "coverage_version": 1,
         "power_flow_eligibility": pf_status,
         "topology_count": len({topology_key(s) for s in samples}),
+        "mapped_topology_count": len({mapped_topology_key(s) for s in samples}),
+        "installed_structure_count": len(
+            {topology_key(s, installed=True) for s in samples}
+        ),
         "operating_condition_count": len(
             {(s.case.id, s.condition.id) for s in samples}
         ),
@@ -176,7 +230,11 @@ def audit_samples(samples, *, history=2, horizon=2, minimum_coverage=0.0):
         "case_distribution": _counts(cases),
         "episode_distribution": _counts(episodes),
         "repeated_source_groups": {k: v for k, v in _counts(sources).items() if v > 1},
-        "windows": {"history": history, "horizon": horizon},
+        "windows": {
+            "history": history,
+            "horizon": horizon,
+            "feature_coverage": feature_coverage or {},
+        },
         "trajectory_axes": _counts(coverage),
         "trajectories": trajectories,
         "event_count": sum(events.values()),

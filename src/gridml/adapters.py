@@ -167,6 +167,7 @@ class MatpowerAdapter:
                 bus=_bus_id(row[0]),
                 in_service=row[7] > 0,
                 pmin_mw=row[9],
+                vm_set_pu=float(row[5]) if row[5] > 0 else None,
                 pmax_mw=row[8],
                 qmin_mvar=row[4],
                 qmax_mvar=row[3],

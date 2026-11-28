@@ -13,6 +13,12 @@ from torch_geometric.data import Data, HeteroData
 from .contracts import EntityOrder
 from .domain import EventRecord, GridSnapshot, Power, Sample, device_state
 from .event_inputs import EventBatch, EventDevice, event_devices, index_history_events
+from .observations import (
+    OBSERVATION_WIDTH,
+    latest_measurements,
+    observation_values,
+    select_channels,
+)
 from .operating import resolve_operating
 
 NODE_CONTINUOUS = 7
@@ -23,6 +29,8 @@ GLOBAL_DIM = 2
 OBS_DIM = 2
 DYNAMIC_NODE = 6
 DYNAMIC_EDGE = 5
+PHYSICAL_NODE_DIM = 20
+PHYSICAL_EDGE_DIM = 2
 KINDS = ("PQ", "PV", "Slack", "Isolated")
 HETERO_TERMINALS = {
     "branch": ("from_terminal", "to_terminal"),
@@ -64,27 +72,10 @@ def _masked_columns(rows, columns):
 
 
 def recent_measurements(sample, observation, cutoff, allowed_sources):
-    recent = {}
     if observation is None:
-        return recent
+        return {}
     as_of = sample.condition.time_s if cutoff is None else cutoff
-    for measurement in sample.measurements.records:
-        if (measurement.variable, measurement.unit) != observation:
-            continue
-        if measurement.time_s > as_of or (
-            allowed_sources is not None and measurement.source not in allowed_sources
-        ):
-            continue
-        previous = recent.get(measurement.device_id)
-        if (
-            previous
-            and previous.time_s == measurement.time_s
-            and previous != measurement
-        ):
-            raise ValueError(f"ambiguous observation for {measurement.device_id}")
-        if previous is None or previous.time_s < measurement.time_s:
-            recent[measurement.device_id] = measurement
-    return recent
+    return latest_measurements(sample, observation, as_of, allowed_sources)
 
 
 def static_graph(
@@ -94,6 +85,8 @@ def static_graph(
     observation: tuple[str, str] | None = None,
     cutoff: float | None = None,
     allowed_sources: frozenset[str] | None = None,
+    physical: bool = False,
+    observation_channels=(),
 ) -> Graph:
     case = sample.case
     if frame is not None and frame.time_s < sample.condition.time_s:
@@ -221,10 +214,92 @@ def static_graph(
             1,
         )
         data.obs_records = [m.model_dump(mode="json") if m else None for m in obs]
+    if physical:
+        _physical_features(data, sample, states, frame)
+    if observation_channels:
+        if cutoff is None:
+            raise ValueError("measurement channels require a physical cutoff")
+        observations = select_channels(
+            sample, observation_channels, cutoff, allowed_sources
+        )
+        for level, inventory, availability, attribute in (
+            ("bus", case.buses, availability, "x"),
+            ("branch", case.branches, branch_availability, "branch_attr"),
+        ):
+            slots = [rows for channel, rows in observations if channel.level == level]
+            if slots:
+                values = [
+                    [
+                        value
+                        for rows in slots
+                        for value in observation_values(
+                            rows.get(item.id) if state.present else None, cutoff
+                        )
+                    ]
+                    for item, state in zip(inventory, availability, strict=True)
+                ]
+                encoded = torch.tensor(values, dtype=torch.float32).reshape(
+                    -1, len(slots) * OBSERVATION_WIDTH
+                )
+                setattr(
+                    data,
+                    attribute,
+                    torch.cat((getattr(data, attribute), encoded), dim=1),
+                )
     graph = GridData(**data.to_dict())
     return Graph(
         graph, EntityOrder(sample.id, tuple(buses), tuple(b.id for b in case.branches))
     )
+
+
+def _physical_features(data, sample, states, frame):
+    case = sample.case
+    generators, shunts = defaultdict(list), defaultdict(list)
+    for d in case.generators:
+        generators[d.bus].append(d)
+    for s in case.shunts:
+        if device_state(s, states).in_service:
+            shunts[s.bus].append(frame.shunt_admittances.get(s.id, s) if frame else s)
+
+    def aggregate(devices, name):
+        values = [getattr(d, name) for d in devices]
+        return (
+            sum(values) / case.base_mva if all(v is not None for v in values) else None
+        )
+
+    nodes = []
+    for bus in case.buses:
+        all_gen = generators[bus.id]
+        online = [d for d in all_gen if device_state(d, states).in_service]
+        v = (
+            bus.vmin_pu,
+            bus.vmax_pu,
+            sum(s.g_pu for s in shunts[bus.id]),
+            sum(s.b_pu for s in shunts[bus.id]),
+            *(
+                aggregate(online, key)
+                for key in ("pmin_mw", "pmax_mw", "qmin_mvar", "qmax_mvar")
+            ),
+            len(online),
+            sum(device_state(d, states).present for d in all_gen),
+        )
+        nodes.append(v if device_state(bus, states).present else [None] * 10)
+    values, mask = _masked_columns(nodes, 10)
+    data.x = torch.cat((data.x, values, mask), dim=1)
+    rating, known = _masked_columns(
+        [
+            [
+                b.rate_mva / case.base_mva
+                if b.rate_mva is not None and device_state(b, states).present
+                else None
+            ]
+            for b in case.branches
+        ],
+        1,
+    )
+    data.branch_attr = torch.cat((data.branch_attr, rating, known), dim=1)
+    data.rate_pu = rating[:, 0]
+    data.rate_known = known[:, 0]
 
 
 class GridData(Data):
@@ -241,6 +316,8 @@ def heterogeneous_graph(
     observation: tuple[str, str] | None = None,
     cutoff: float | None = None,
     allowed_sources: frozenset[str] | None = None,
+    physical: bool = False,
+    observation_channels=(),
 ) -> tuple[HeteroData, dict[str, tuple[str, ...]]]:
     entry = static_graph(
         sample,
@@ -248,6 +325,8 @@ def heterogeneous_graph(
         observation=observation,
         cutoff=cutoff,
         allowed_sources=allowed_sources,
+        physical=physical,
+        observation_channels=observation_channels,
     )
     graph = HeteroData()
     graph["bus"].x = entry.data.x
@@ -255,6 +334,9 @@ def heterogeneous_graph(
     graph["bus"].present = graph.node_present = entry.data.node_present
     graph.branch_present = entry.data.branch_present
     graph.u = entry.data.u
+    if physical:
+        graph.rate_pu = entry.data.rate_pu
+        graph.rate_known = entry.data.rate_known
     ids = {"bus": entry.order.node_ids, "physical_branch": entry.order.edge_ids}
     bus_index = {key: i for i, key in enumerate(entry.order.node_ids)}
     case, condition = sample.case, sample.condition
@@ -303,7 +385,8 @@ def heterogeneous_graph(
                 else condition.load.get(device.id, device)
             )
             return [pu(point.p_mw), pu(point.q_mvar)] if point else [None, None]
-        return [device.g_pu, device.b_pu]
+        admittance = frame.shunt_admittances.get(device.id, device) if frame else device
+        return [admittance.g_pu, admittance.b_pu]
 
     for kind, devices in devices_by_type.items():
         ids[kind] = tuple(device.id for device in devices)
@@ -328,6 +411,19 @@ def heterogeneous_graph(
             )
             active = torch.tensor([s.in_service for s in states], dtype=torch.float32)
             graph[kind].x = torch.cat((values, mask, active[:, None]), dim=1)
+            if physical and kind == "generator":
+                gp, valid = _masked_columns(
+                    [
+                        [
+                            condition.generator_voltage_setpoints.get(d.id, d.vm_set_pu)
+                            if state.in_service
+                            else None
+                        ]
+                        for d, state in zip(devices, states, strict=True)
+                    ],
+                    1,
+                )
+                graph[kind].x = torch.cat((graph[kind].x, gp, valid), dim=1)
             terminals = ([d.bus for d in devices],)
         if observation is not None:
             rows = [recent.get(d.id) for d in devices]

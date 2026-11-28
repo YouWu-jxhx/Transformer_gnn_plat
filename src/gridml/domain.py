@@ -62,6 +62,7 @@ class Generator(Device):
     qmin_mvar: float | None = None
     qmax_mvar: float | None = None
     renewable: bool = False
+    vm_set_pu: float | None = Field(default=None, gt=0)
 
     @model_validator(mode="after")
     def check_limits(self) -> Self:
@@ -145,6 +146,7 @@ class OperatingCondition(Record):
     load: dict[str, Power] = Field(default_factory=dict)
     dispatch: dict[str, Power] = Field(default_factory=dict)
     states: dict[str, SwitchState] = Field(default_factory=dict)
+    generator_voltage_setpoints: dict[str, float] = Field(default_factory=dict)
     environment: dict[str, float] = Field(default_factory=dict)
 
 
@@ -160,6 +162,11 @@ class BranchFlow(Record):
     loading_fraction: float | None = Field(default=None, ge=0)
 
 
+class ShuntAdmittance(Record):
+    g_pu: float
+    b_pu: float
+
+
 class GridSnapshot(Record):
     time_s: float
     source: Literal["simulation", "reference", "ground_truth", "prediction"]
@@ -169,12 +176,14 @@ class GridSnapshot(Record):
     branches: dict[str, BranchFlow] = Field(default_factory=dict)
     generators: dict[str, Power] = Field(default_factory=dict)
     loads: dict[str, Power] = Field(default_factory=dict)
+    shunt_admittances: dict[str, ShuntAdmittance] = Field(default_factory=dict)
     stage: str | None = None
     generation: int | None = Field(default=None, ge=0)
     local_depth: int | None = Field(default=None, ge=0)
     graph_parent: str | None = None
     observed_devices: tuple[str, ...] | None = None
     voltage_setpoints: dict[str, float] = Field(default_factory=dict)
+    generator_voltage_setpoints: dict[str, float] = Field(default_factory=dict)
 
 
 class Measurement(Record):
@@ -270,6 +279,7 @@ class LabelProtocol(Record):
     denominator: int | None = Field(default=None, gt=0)
     distribution: str | None = None
     consequence: str | None = None
+    fault_context: Literal["pre_contingency", "post_contingency"] | None = None
     time_axis: Literal["seconds", "journal_step"] | None = None
     window: float | None = Field(default=None, gt=0)
 
@@ -280,6 +290,48 @@ class LabelProtocol(Record):
         if self.time_axis == "journal_step" and not self.window.is_integer():
             raise ValueError("precomputed journal-step window must be integral")
         return self
+
+
+class ExposureEstimate(Record):
+    failures: int = Field(ge=0)
+    trials: int = Field(gt=0)
+    lower: float = Field(ge=0, le=1)
+    upper: float = Field(ge=0, le=1)
+
+    @model_validator(mode="after")
+    def check_estimate(self):
+        if (
+            self.failures > self.trials
+            or not self.lower <= self.failures / self.trials <= self.upper
+        ):
+            raise ValueError("invalid exposure estimate")
+        return self
+
+
+class CriticalityEvidence(Record):
+    baseline_id: NonEmptyStr
+    intervention_id: NonEmptyStr
+    baseline_outcome: float
+    intervention_outcome: float
+    intervention_source: NonEmptyStr
+    intervention_offset: float = Field(ge=0)
+    initial_disturbance: tuple[str, ...]
+    condition_fingerprint: NonEmptyStr
+
+
+class PowerFlowProvenance(Record):
+    sample_id: NonEmptyStr
+    episode_id: NonEmptyStr
+    condition_id: NonEmptyStr
+    input_coordinate: float
+    result_coordinate: float | None = None
+    converged: Literal[True] | None = None
+    axis: Literal["seconds", "journal_step"]
+    stage: NonEmptyStr
+    generation: int | None = None
+    local_depth: int | None = None
+    graph_parent: str | None = None
+    input_fingerprint: NonEmptyStr
 
 
 class Sample(Record):
@@ -295,20 +347,44 @@ class Sample(Record):
     groups: dict[str, str] = Field(default_factory=dict)
     labels: dict[str, dict[str, float | None]] = Field(default_factory=dict)
     label_protocols: dict[str, LabelProtocol] = Field(default_factory=dict)
+    exposure_estimates: dict[str, ExposureEstimate] = Field(default_factory=dict)
+    criticality_pairs: dict[str, CriticalityEvidence] = Field(default_factory=dict)
     power_flow_input: float | None = None
+    power_flow_origin: PowerFlowProvenance | None = None
 
     @model_validator(mode="after")
     def check_references(self) -> Self:
+        branches = {branch.id for branch in self.case.branches}
+        for key, row in self.exposure_estimates.items():
+            if (
+                key not in branches
+                or self.labels.get("susceptibility", {}).get(key)
+                != row.failures / row.trials
+            ):
+                raise ValueError(
+                    f"exposure estimate does not match susceptibility label for {key}"
+                )
+        for key, row in self.criticality_pairs.items():
+            if (
+                key not in branches
+                or self.labels.get("criticality", {}).get(key)
+                != row.intervention_outcome - row.baseline_outcome
+            ):
+                raise ValueError(
+                    f"pair evidence does not match criticality label for {key}"
+                )
         buses = {item.id for item in self.case.buses}
         branches = {item.id for item in self.case.branches}
         generators = {item.id for item in self.case.generators}
         loads = {item.id for item in self.case.loads}
+        shunts = {item.id for item in self.case.shunts}
         devices = {item.id for item in self.case.devices}
         references = [
             (self.condition.buses, buses),
             (self.condition.states, devices),
             (self.condition.load, loads),
             (self.condition.dispatch, generators),
+            (self.condition.generator_voltage_setpoints, generators),
             ((m.device_id for m in self.measurements.records), devices),
         ]
         frames = (self.snapshot,) if self.snapshot else ()
@@ -329,7 +405,9 @@ class Sample(Record):
                     (frame.branches, branches),
                     (frame.generators, generators),
                     (frame.loads, loads),
+                    (frame.shunt_admittances, shunts),
                     (frame.voltage_setpoints, buses),
+                    (frame.generator_voltage_setpoints, generators),
                     (frame.states, devices),
                     (frame.observed_devices or (), devices),
                 ]
