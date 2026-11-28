@@ -93,7 +93,7 @@ def demo(workspace, count, epochs, device):
             "fault_prediction",
             "transformer",
             "network_case",
-            {"fault_window_seconds": 5},
+            {"fault_window_seconds": 2},
         ),
         (
             versions[1],

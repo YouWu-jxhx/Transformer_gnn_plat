@@ -10,7 +10,7 @@ from torch import Tensor
 
 from .domain import Record, Sample, device_state
 from .operating import resolve_operating
-from .physics import branch_admittance
+from .physics import branch_admittance, validate_ac
 
 Term = Literal[
     "active_balance",
@@ -24,6 +24,14 @@ Term = Literal[
     "voltage_setpoint",
     "reference_angle",
 ]
+
+
+OPERATING_TERMS = {
+    "voltage_bounds": "voltage_limits_pu",
+    "generator_p_bounds": "generator_limits_mw_mvar",
+    "generator_q_bounds": "generator_limits_mw_mvar",
+    "thermal_bounds": "thermal_excess_mva",
+}
 
 
 class PhysicsLossConfig(Record):
@@ -55,6 +63,7 @@ class ACCaseInput:
     generator_bus: Tensor
     generator_active: Tensor
     individual_generator_bounds: Tensor
+    safe_reference_terms: Tensor
 
     def to(self, device):
         return ACCaseInput(
@@ -62,7 +71,7 @@ class ACCaseInput:
         )
 
 
-def ac_case_input(sample: Sample) -> ACCaseInput:
+def ac_case_input(sample: Sample, *, safety_terms=()) -> ACCaseInput:
     case, condition = sample.case, sample.condition
     if sample.snapshot is not None and sample.snapshot.converged is False:
         raise ValueError("exclude known nonconverged cases from physics loss")
@@ -137,6 +146,18 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
             else (inf, inf, inf, inf)
         )
 
+    checks = {}
+    if (
+        sample.snapshot is not None
+        and sample.snapshot.converged is True
+        and set(safety_terms) & OPERATING_TERMS.keys()
+    ):
+        checks = {
+            item.name: item.passed
+            for item in validate_ac(case, condition, sample.snapshot)
+        }
+    safe = [checks.get(name) is True for name in OPERATING_TERMS.values()]
+
     return ACCaseInput(
         torch.tensor(node_active, dtype=torch.bool),
         torch.tensor(edge_active, dtype=torch.bool),
@@ -169,6 +190,7 @@ def ac_case_input(sample: Sample) -> ACCaseInput:
             ],
             dtype=torch.float64,
         ).reshape(-1, 4),
+        torch.tensor(safe, dtype=torch.bool),
     )
 
 
@@ -285,6 +307,11 @@ def batch_residual_terms(outputs, cases, weights):
         )
         for key, value in residuals.items():
             if weights.get(key, 0):
+                if (
+                    key in OPERATING_TERMS
+                    and not case.safe_reference_terms[tuple(OPERATING_TERMS).index(key)]
+                ):
+                    value = value[:0]
                 terms[key].append((value.square().sum(), value.numel()))
         n, e, g = n + nb, e + ne, g + ng
     if (

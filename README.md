@@ -27,7 +27,7 @@ $datasetVersion = .\scripts\power-ml.ps1 -m gridml ingest --workspace $gridmlWor
 
 `ingest` 支持规范 JSON、带 `sample_json` 列的 CSV/NPZ/HDF5/Parquet、MATPOWER v2 数字矩阵 `.m` 及 `mpc` 结构 `.mat`。MATPOWER/PGLib 入口用 `--adapter matpower --frequency 60` 指明频率。`.m` 仅解析数值矩阵。AC 潮流训练需要另行提供收敛解，输入映射和求解结果在 Adapter 的 `from_mapping(..., result=..., result_source=...)` 中分别传入。普通外部表格可实现 `DataAdapter.load(path)`，输出带单位和设备 ID 的 `Sample`。
 
-同一实验可增加 `epochs` 并用 `run --resume --run-id pf-01` 从 `last.pt` 继续。模型比较使用 `compare --models mlp graphsage --seeds 11 23 37`，同一比较共享数据划分。以下命令对未标注样本执行批量推理。
+同一实验可增加 `epochs` 并用 `run --resume --run-id pf-01` 从 `last.pt` 继续。模型比较使用 `compare --models mlp graphsage --seeds 11 23 37`，同一比较共享固定划分。各候选只在验证集选择架构和训练种子，只有选中的检查点进入测试集。报告中的区间描述同一验证队列上的训练种子变动。以下命令对未标注样本执行批量推理。
 
 ~~~powershell
 .\scripts\power-ml.ps1 -m gridml predict --workspace $gridmlWorkspace --dataset $unlabeledVersion --checkpoint "$gridmlWorkspace\experiments\pf-01\best.pt" --output "$gridmlWorkspace\unlabeled-predictions.json"
@@ -39,7 +39,7 @@ $datasetVersion = .\scripts\power-ml.ps1 -m gridml ingest --workspace $gridmlWor
 
 - [架构](docs/ARCHITECTURE.md)、[领域数据](docs/DATA_SCHEMA.md)、[模型 API](docs/MODEL_API.md)、[任务 API](docs/TASK_API.md)、[训练 API](docs/TRAINING_API.md)
 - [实验设计](docs/EXPERIMENT_DESIGN.md)、[物理验证](docs/PHYSICS_VALIDATION.md)、[可解释性](docs/INTERPRETABILITY_DESIGN.md)
-- [当前状态](docs/STATUS.md)、[六项科研任务使用指南](docs/RESEARCH_WORKFLOWS.md)、[本轮真实数据与测试验收](docs/RESEARCH_ACCEPTANCE.md)
+- [当前状态](docs/STATUS.md)、[六项科研任务使用指南](docs/RESEARCH_WORKFLOWS.md)、[第三轮有效性验收](docs/RESEARCH_VALIDITY_REPAIR_ROUND3.md)、[第二轮正确性验收](docs/RESEARCH_VALIDITY_REPAIR_ROUND2.md)、[首轮验收](docs/RESEARCH_ACCEPTANCE.md)
 
 内置验收使用解析两母线潮流和离线合成线路/时序数据。模型预测的误差和物理检查独立记录。现实数据下的训练泛化、工业规模性能、外部求解器交叉运行和高级解释性分析需要分项验证。
 

@@ -179,7 +179,10 @@ def test_journal_steps_unknown_actions_and_partial_target_masks():
 def test_precomputed_experiment_protocol_is_required():
     sample = synthetic(0, Random(1))
     sample = sample.model_copy(
-        update={"origin": sample.origin.model_copy(update={"source": "field"})}
+        update={
+            "origin": sample.origin.model_copy(update={"source": "field"}),
+            "label_protocols": {},
+        }
     )
     for task in ("susceptibility", "criticality", "fault_identification"):
         with pytest.raises(ValueError, match="need"):
@@ -191,6 +194,7 @@ def test_precomputed_experiment_protocol_is_required():
                     source="independent ensemble",
                     protocol="held-out generator sampling",
                     denominator=40,
+                    denominator_scope="uniform",
                     distribution="specified fixture distribution",
                 )
             }

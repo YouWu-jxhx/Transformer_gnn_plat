@@ -39,6 +39,25 @@ SOURCE_KINDS = (
 PARAMETERS = ("load_before_mw", "load_after_mw", "load_mw", "generation", "local_depth")
 DEVICE_FEATURE_WIDTH = 10
 ALIASES = {"line_trip": "branch_trip", "gen_trip": "generator_trip"}
+_EVENT_DEVICE = {
+    "branch_trip": {"branch", "transformer"},
+    "branch_close": {"branch", "transformer"},
+    "bus_trip": {"bus"},
+    "generator_trip": {"generator"},
+    "generator_start": {"generator"},
+    "load_shed": {"load"},
+    "load_restore": {"load"},
+    "shunt_switch": {"shunt"},
+}
+
+
+def event_kind_issue(event, device_kind):
+    name = ALIASES.get(event.kind, event.kind)
+    if name == "unknown" or name not in {*EVENT_KINDS, "external_disturbance"}:
+        return f"unmapped_event_type:{event.kind}"
+    if name in _EVENT_DEVICE and device_kind not in _EVENT_DEVICE[name]:
+        return f"event_device_mismatch:{event.kind}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -108,6 +127,19 @@ class EventBatch:
     device_features: Tensor
     records: tuple[tuple[EventRecord, ...], ...]
 
+    @property
+    def unmodeled_event_kinds(self):
+        return tuple(
+            sorted(
+                {
+                    event.kind
+                    for rows in self.records
+                    for event in rows
+                    if ALIASES.get(event.kind, event.kind) not in EVENT_KINDS[1:]
+                }
+            )
+        )
+
     def to(self, device):
         return EventBatch(
             *(getattr(self, field.name).to(device) for field in fields(self)[:-1]),
@@ -140,6 +172,9 @@ def index_history_events(histories) -> EventBatch:
             index = len(times)
             device = history.devices[event.device_id]
             name = ALIASES.get(event.kind, event.kind)
+            issue = event_kind_issue(event, device.kind)
+            if issue and issue.startswith("event_device_mismatch"):
+                raise ValueError(f"{issue}: {event.device_id}")
             types.append(EVENT_KINDS.index(name) if name in EVENT_KINDS else 0)
             devices.append(DEVICE_KINDS.index(device.kind))
             equipment.append(device.physical)
