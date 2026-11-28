@@ -20,7 +20,13 @@ from scipy.stats import t as student_t
 
 from . import __version__
 from .data import DatasetStore, quality, write_json
-from .event_evaluation import criticality_report, event_report
+from .event_evaluation import (
+    choose_threshold,
+    criticality_report,
+    event_report,
+    fault_operating_point,
+    fault_prediction_report,
+)
 from .experiment_data import (
     ExperimentConfig,
     checkpoint_config,
@@ -109,6 +115,7 @@ def run(
     probe: bool = False,
     solver=None,
     allow_source_change: bool = False,
+    selection_only: bool = False,
 ):
     if allow_source_change and not resume:
         raise ValueError("source migration applies only when resuming")
@@ -151,7 +158,9 @@ def run(
         pos_weight=config.pos_weight,
         focal_gamma=config.focal_gamma,
     )
-    scales = fit_pf_scales(train(0), task.fields) if config.pf_objective else None
+    scales = (
+        fit_pf_scales(train(0), task.fields) if config.task == "power_flow" else None
+    )
     if scales is not None:
         from dataclasses import replace
 
@@ -170,9 +179,11 @@ def run(
     )
     provenance = environment()
     target_contract = {
-        "cascade": "direct_branch_trip_exposure_v2",
-        "fault_prediction": "contingency_branch_trip_exposure_v2",
-        "susceptibility": "exposure_weighted_probability_v2",
+        "power_flow": "fixed_modes_scaled_pf_v2",
+        "cascade": "direct_branch_trip_exposure_v3",
+        "fault_prediction": "contingency_branch_trip_exposure_v3",
+        "susceptibility": "exposure_weighted_probability_v3",
+        "criticality": "verified_history_intervention_v2",
     }.get(config.task)
     context = {
         **({"target_contract": target_contract} if target_contract else {}),
@@ -221,16 +232,7 @@ def run(
         patience=config.patience,
     )
     engine.use_best()
-    test_loss, metrics = engine.evaluate(test(0))
-    selected_samples = {s.id: s for s in task_samples(samples, config)}
-    predictions, physics = export_outputs(
-        engine,
-        test,
-        task,
-        selected_samples,
-        config,
-        solver=solver,
-    )
+    validation_loss, validation_metrics = engine.evaluate(validation(0))
     report = {
         **context,
         "config": config.model_dump(mode="json"),
@@ -241,9 +243,10 @@ def run(
         "completed_epoch": engine.epoch,
         "global_step": engine.global_step,
         "best_epoch": engine.best_epoch,
-        "test_loss": test_loss,
-        "loss_components": engine.evaluation_terms,
-        "test_metrics": metrics,
+        "validation_loss": validation_loss,
+        "validation_metrics": validation_metrics,
+        "validation_loss_components": engine.evaluation_terms,
+        "evaluation_partition": "validation" if selection_only else "test",
         "split_diagnostics": diagnostics,
         "data_quality": dataset_quality,
         "checkpoint": {"best": "best.pt", "last": "last.pt"},
@@ -251,21 +254,46 @@ def run(
         "elapsed_s": time.perf_counter() - started,
         "created_utc": datetime.now(timezone.utc).isoformat(),
     }
-    if config.task == "cascade":
+    write_json(directory / "training.json", fitted)
+    if selection_only:
+        write_json(directory / "experiment.json", report)
+        return directory, report
+    selected_samples = {s.id: s for s in task_samples(samples, config)}
+    validation_rows = []
+    operating_point = None
+    if config.task in {"cascade", "fault_prediction"}:
         validation_rows, _ = export_outputs(
             engine, validation, task, selected_samples, config
         )
+        operating_point = (
+            choose_threshold(validation_rows)
+            if config.task == "cascade"
+            else fault_operating_point(validation_rows)
+        )
+    test_loss, test_metrics = engine.evaluate(test(0))
+    report.update(
+        test_loss=test_loss,
+        test_metrics=test_metrics,
+        loss_components=engine.evaluation_terms,
+    )
+    predictions, physics = export_outputs(
+        engine, test, task, selected_samples, config, solver=solver
+    )
+    if config.task == "fault_prediction":
+        report["fault_evaluation"] = fault_prediction_report(
+            predictions, operating_point
+        )
+    if config.task == "cascade":
         training_rows, _ = export_outputs(
             engine, train, task, selected_samples, config, labels_only=True
         )
         report["cascade_evaluation"] = event_report(
-            predictions, validation_rows, training_rows
+            predictions, validation_rows, training_rows, operating_point=operating_point
         )
     if config.task == "criticality":
         report["criticality_ranking"] = criticality_report(
             predictions, selected_samples
         )
-    write_json(directory / "training.json", fitted)
     write_json(directory / "predictions.json", predictions)
     if physics:
         write_json(directory / "physics.json", physics)
@@ -301,21 +329,25 @@ def compare_runs(
         for seed in seeds
     ]
     raw_results = []
+    shared_split = None
     for variant in variants:
-        _, result = run(workspace, version, variant)
+        _, result = run(workspace, version, variant, selection_only=True)
+        if shared_split is not None and result["split"] != shared_split:
+            raise ValueError("model comparison requires identical partitions")
+        shared_split = result["split"]
         raw_results.append(
             {
                 "run_id": result["run_id"],
                 "model": variant.model,
                 "seed": variant.seed,
-                "test_loss": result["test_loss"],
-                "metrics": result["test_metrics"],
+                "validation_loss": result["validation_loss"],
+                "metrics": result["validation_metrics"],
             }
         )
     estimates = {}
     for model in models:
         values = np.array(
-            [row["test_loss"] for row in raw_results if row["model"] == model]
+            [row["validation_loss"] for row in raw_results if row["model"] == model]
         )
         deviation = float(values.std(ddof=1)) if len(values) > 1 else None
         mean = float(values.mean())
@@ -329,19 +361,44 @@ def compare_runs(
         estimates[model] = {
             "mean": mean,
             "std": deviation,
-            "confidence_95_t": [mean - margin, mean + margin]
+            "seed_mean_interval_95_t": [mean - margin, mean + margin]
             if margin is not None
             else None,
-            "n": len(values),
+            "n_seeds": len(values),
         }
     directory = workspace / "comparisons" / uuid4().hex[:12]
-    write_json(
-        directory / "comparison.json",
-        {"runs": raw_results, "test_loss": estimates, "split_seed": config.split_seed},
+    architecture = min(estimates, key=lambda key: (estimates[key]["mean"], key))
+    winner = min(
+        (row for row in raw_results if row["model"] == architecture),
+        key=lambda row: (row["validation_loss"], row["seed"]),
     )
+    report = {
+        "runs": raw_results,
+        "validation_loss": estimates,
+        "split_seed": config.split_seed,
+        "selection_partition": "validation",
+        "selected": winner,
+        "test_evaluation": None,
+        "uncertainty_basis": "variation across training seeds on the same validation cohort; no test-population interval",
+    }
+    write_json(directory / "comparison.json", report)
+    selected_config = next(
+        cfg
+        for cfg in variants
+        if (cfg.model, cfg.seed) == (winner["model"], winner["seed"])
+    )
+    _, final = run(
+        workspace, version, selected_config, run_id=winner["run_id"], resume=True
+    )
+    report["test_evaluation"] = {
+        "run_id": final["run_id"],
+        "loss": final["test_loss"],
+        "metrics": final["test_metrics"],
+    }
+    write_json(directory / "comparison.json", report)
     with (directory / "summary.csv").open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(
-            stream, fieldnames=["run_id", "model", "seed", "test_loss"]
+            stream, fieldnames=["run_id", "model", "seed", "validation_loss"]
         )
         writer.writeheader()
         writer.writerows(

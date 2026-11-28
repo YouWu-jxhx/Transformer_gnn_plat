@@ -1,6 +1,6 @@
 # GridML 项目状态
 
-2026-11-28 从 GitHub `main` 的 `91ca77a` 重新核对并更新，使用 Windows `power-ml` 和原依赖锁。具体证据、使用方式和残留限制见 [本轮验收](RESEARCH_ACCEPTANCE.md) 与 [科研实验使用指南](RESEARCH_WORKFLOWS.md)。
+2026-11-28 从 GitHub `main` 的 `91ca77a` 重新核对并更新，使用 Windows `power-ml` 和原依赖锁。第二轮进一步核验标签暴露、配对、输入和数据隔离。具体证据、使用方式和残留限制见 [第二轮验收](RESEARCH_VALIDITY_REPAIR_ROUND2.md) 与 [科研实验使用指南](RESEARCH_WORKFLOWS.md)。
 
 | 能力 | 当前证据 |
 | --- | --- |

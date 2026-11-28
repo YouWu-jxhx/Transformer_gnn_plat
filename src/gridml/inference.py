@@ -47,7 +47,13 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     samples = DatasetStore(workspace).load(version)
     temporal = config.task == "cascade"
     if config.task == "power_flow":
-        samples = task_samples(samples, config, inference=True)
+        samples = task_samples(
+            samples,
+            config,
+            inference=True,
+            legacy_pf_inputs=context.get("target_contract")
+            != "fixed_modes_scaled_pf_v2",
+        )
         if config.pf_mode == "stages":
             samples = tuple(
                 s
@@ -56,7 +62,10 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
             )
     elif config.task == "fault_prediction":
         samples = tuple(
-            fault_input_view(sample, config.fault_context) for sample in samples
+            fault_input_view(
+                sample, config.fault_context, post_input=config.fault_post_input
+            )
+            for sample in samples
         )
         if any(
             s.trajectory and s.trajectory.time_axis != config.temporal_axis

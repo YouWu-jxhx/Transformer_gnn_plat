@@ -1,5 +1,6 @@
 """Analytic and synthetic data for independent acceptance runs."""
 
+import hashlib
 import math
 from pathlib import Path
 from random import Random
@@ -11,6 +12,7 @@ from .domain import (
     Bus,
     BusInput,
     BusState,
+    CriticalityEvidence,
     EventRecord,
     Generator,
     GridCase,
@@ -24,6 +26,7 @@ from .domain import (
     SwitchState,
     Trajectory,
 )
+from .pf_stages import pf_fingerprint
 
 ANALYTIC_SOURCE = "gridml:analytic-lossless-two-bus:v1"
 SYNTHETIC_SOURCE = "gridml:synthetic-offline-fixture:v1"
@@ -187,6 +190,7 @@ def synthetic(index, rng):
             GridSnapshot(
                 time_s=instant,
                 source="simulation",
+                observed_devices=tuple(d.id for d in case.devices),
                 states=dict(states),
                 buses={
                     bus.id: BusState(vm_pu=1 - 0.001 * load - step * 0.005)
@@ -208,6 +212,8 @@ def synthetic(index, rng):
             for i, (bus, load) in enumerate(zip(nodes, loads, strict=True))
         )
     )
+    # The offline structural fixture shares a single baseline by construction.
+    identity = pf_fingerprint(case, condition)
     return Sample(
         id=name,
         case=case,
@@ -216,6 +222,23 @@ def synthetic(index, rng):
         trajectory=Trajectory(
             id=f"episode:{name}", frames=tuple(frames), events=tuple(events)
         ),
+        criticality_pairs={
+            key: CriticalityEvidence(
+                baseline_id=f"{name}:toy-control",
+                intervention_id=f"{name}:toy-trip:{key}",
+                baseline_outcome=0.0,
+                intervention_outcome=value,
+                intervention_source="gridml:synthetic-structural-outcome",
+                intervention_offset=0.8,
+                initial_disturbance=(),
+                condition_fingerprint=identity,
+                pre_history_sha256=hashlib.sha256(
+                    frames[0].model_dump_json().encode()
+                ).hexdigest(),
+                outage_confirmed_at=0.8,
+            )
+            for key, value in consequence.items()
+        },
         labels={
             "fault_prediction": faults,
             "fault_identification": faults,

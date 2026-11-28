@@ -115,55 +115,75 @@ def _physics(sample, predictions):
 
 
 def physics_summary(records):
-    required = {
+    limits = {"voltage_limits_pu", "thermal_excess_mva", "generator_limits_mw_mvar"}
+    equations = {
         "prediction_value_domain",
         "island_reference_count",
         "reference_angle_rad",
-        "voltage_limits_pu",
         "voltage_setpoint_pu",
         "active_injection_mw",
         "reactive_injection_mvar",
         "terminal_flow_mw_mvar",
-        "thermal_excess_mva",
         "loading_fraction",
-        "generator_limits_mw_mvar",
     }
-    checked = passed = 0
+    groups = {
+        "combined": equations | limits,
+        "equation_consistency": equations,
+        "operating_limits": limits,
+    }
+    tallies = {
+        name: {"passed": 0, "failed": 0, "unassessed": 0, "inapplicable": 0}
+        for name in groups
+    }
     counts = {}
     for record in records:
-        checks = record["prediction"]
-        comparable = {
-            entry["name"]
-            for entry in checks
-            if entry["passed"] is not None or entry.get("applicable") is False
-        }
-        failed = any(entry["passed"] is False for entry in checks)
-        if failed or required <= comparable:
-            checked += 1
-            passed += not failed
-        for entry in checks:
+        checks = {entry["name"]: entry for entry in record["prediction"]}
+        for group, required in groups.items():
+            applicable = {
+                key
+                for key in required
+                if checks.get(key, {}).get("applicable") is not False
+            }
+            errors = {key for key, row in checks.items() if row["passed"] is False}
+            if (errors & applicable) or (
+                group != "operating_limits"
+                and errors & {"ac_inputs", "snapshot_convergence"}
+            ):
+                outcome = "failed"
+            elif not applicable:
+                outcome = "inapplicable"
+            elif all(checks.get(key, {}).get("passed") is True for key in applicable):
+                outcome = "passed"
+            else:
+                outcome = "unassessed"
+            tallies[group][outcome] += 1
+        for key, entry in checks.items():
             counter = counts.setdefault(
-                entry["name"],
-                {"passes": 0, "fails": 0, "unassessed": 0, "inapplicable": 0},
+                key, {"passes": 0, "fails": 0, "unassessed": 0, "inapplicable": 0}
             )
-            outcome = entry["passed"]
-            counter[
+            state = entry["passed"]
+            outcome = (
                 "passes"
-                if outcome is True
+                if state is True
                 else "fails"
-                if outcome is False
-                else "inapplicable"
-                if entry.get("applicable") is False
-                else "unassessed"
-            ] += 1
+                if state is False
+                else (
+                    "inapplicable" if entry.get("applicable") is False else "unassessed"
+                )
+            )
+            counter[outcome] += 1
+    for results in tallies.values():
+        assessed = results["passed"] + results["failed"]
+        results.update(
+            assessed=assessed,
+            feasible_fraction=results["passed"] / assessed if assessed else None,
+        )
     return {
         "samples": len(records),
-        "assessed": checked,
-        "passed": passed,
-        "failed": checked - passed,
-        "unassessed": len(records) - checked,
-        "feasible_fraction": passed / checked if checked else None,
+        **tallies["combined"],
         "by_check": counts,
+        "equation_consistency": tallies["equation_consistency"],
+        "operating_limits": tallies["operating_limits"],
     }
 
 
@@ -257,18 +277,31 @@ def export_outputs(
                                 if i == 0
                                 else order.output_times[i - 1]
                             )
-                            event_ids = [
-                                event
+                            event_coordinates = {
+                                event: point
                                 for point, event in event_index[order.sample_id].get(
                                     entity_id, ()
                                 )
                                 if previous is not None
                                 and coord is not None
                                 and previous < point <= coord
-                            ]
+                            }
+                            if (
+                                valid
+                                and truth.values[offset, i] == 1
+                                and event_coordinates
+                            ):
+                                first = min(
+                                    event_coordinates,
+                                    key=lambda key: (event_coordinates[key], key),
+                                )
+                                event_coordinates = {first: event_coordinates[first]}
+                            else:
+                                event_coordinates = {}
                             event_metadata = {
                                 "target_start": previous,
-                                "event_ids": event_ids,
+                                "event_ids": list(event_coordinates),
+                                "event_coordinates": event_coordinates,
                                 "network_case": sample.case.id,
                                 "operating_condition": sample.groups.get(
                                     "operating_condition", sample.condition.id

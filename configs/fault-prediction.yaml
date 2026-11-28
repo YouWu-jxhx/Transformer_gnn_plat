@@ -4,6 +4,6 @@ strategy: network_case
 split_seed: 41
 seed: 19
 epochs: 16
-fault_window_seconds: 5
+fault_window_seconds: 2
 device: cpu
-description: Synthetic offline branch classification
+description: Synthetic event forecast with a measured two-second endpoint

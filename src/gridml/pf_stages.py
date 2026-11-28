@@ -5,7 +5,7 @@ import json
 
 from .domain import BusInput, PowerFlowProvenance, device_state
 from .operating import operating_topology_issue
-from .task_inputs import PF_STAGES
+from .task_inputs import PF_STAGES, fixed_pf_modes, pf_exogenous_input
 
 
 def pf_fingerprint(case, condition):
@@ -133,7 +133,9 @@ def _matching_reference(frame, result, case, states):
     )
 
 
-def power_flow_stages(sample, *, inference=False, physics_only=False):
+def power_flow_stages(
+    sample, *, inference=False, physics_only=False, legacy_inputs=False, exclusions=None
+):
     if sample.power_flow_origin or not sample.trajectory or not sample.simulation:
         return (sample,)
     frames = sample.trajectory.frames
@@ -184,7 +186,18 @@ def power_flow_stages(sample, *, inference=False, physics_only=False):
             reference = None
             # Inference never reads the outcome, including its convergence or coordinate.
             if not inference:
-                if _matching_reference(frame, candidate, case, states):
+                matched = _matching_reference(frame, candidate, case, states)
+                if (
+                    matched
+                    and not fixed_pf_modes(case, candidate, states)
+                    and not legacy_inputs
+                ):
+                    if exclusions is not None:
+                        exclusions[f"{sample.id}@pf:{index}"] = (
+                            "unsupported PF bus mode transition (including PV/PQ or Slack)"
+                        )
+                    continue
+                if matched:
                     reference = candidate.model_copy(
                         update={
                             **{
@@ -211,6 +224,10 @@ def power_flow_stages(sample, *, inference=False, physics_only=False):
                     and candidate.converged is False
                 ):
                     continue
+            if not legacy_inputs:
+                condition = pf_exogenous_input(
+                    sample.model_copy(update={"case": case, "condition": condition})
+                ).condition
             identity = pf_fingerprint(case, condition)
             provenance = PowerFlowProvenance(
                 sample_id=sample.id,

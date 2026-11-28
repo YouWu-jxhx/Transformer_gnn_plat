@@ -7,11 +7,13 @@ from pathlib import Path
 
 from gridml.accfm import AcCfmAdapter
 from gridml.data import DatasetStore, write_json
-from gridml.experiment_data import prepare, read_config
+from gridml.experiment_data import prepare, read_config, window_starts
 from gridml.experiments import run
 from gridml.pf_stages import power_flow_stages
 from gridml.physics import validate_ac
-from gridml.task_inputs import event_quality
+from gridml.risk import BranchExposure
+from gridml.task_inputs import PF_STAGES, event_quality
+from gridml.tasks import labels_for
 
 
 def main():
@@ -75,8 +77,12 @@ def main():
     stages = Counter()
     per_episode = {}
     fingerprints = set()
+    rejected_mode = {}
+    residual_max = {}
+    pf_inputs = 0
     for sample in episodes:
-        candidate = power_flow_stages(sample)
+        pf_inputs += sum(f.stage in PF_STAGES for f in sample.trajectory.frames)
+        candidate = power_flow_stages(sample, exclusions=rejected_mode)
         per_episode[sample.id] = len(candidate)
         for row in candidate:
             origin = row.power_flow_origin
@@ -85,30 +91,83 @@ def main():
             for check in validate_ac(row.case, row.condition, row.snapshot):
                 outcome = str(check.passed) if check.applicable else "inapplicable"
                 passes[f"{check.name}/{outcome}"] += 1
+                if check.maximum_error is not None:
+                    residual_max[check.name] = max(
+                        residual_max.get(check.name, 0), check.maximum_error
+                    )
     report.update(
         pf_pairs=sum(stages.values()),
         pf_pairs_by_stage=stages,
         pf_pairs_by_episode=per_episode,
         pf_exact_input_count=len(fingerprints),
         pf_reference_checks=passes,
+        pf_reference_maximum_errors=residual_max,
+        pf_input_candidates=pf_inputs,
+        pf_excluded_inputs=pf_inputs - sum(stages.values()),
+        pf_unsupported_mode_transitions=rejected_mode,
     )
     configs = Path(__file__).resolve().parents[1] / "configs"
     try:
         prepare(episodes, read_config(configs / "power-flow-research.yaml"))
     except ValueError as error:
         report["pf_training_partition_error"] = str(error)
+    config = read_config(configs / "cascade-research.yaml")
+    labels = Counter()
+    by_episode = {}
+    for sample in eligible:
+        row = Counter()
+        risk = BranchExposure(sample)
+        for start in window_starts(sample, config):
+            target = labels_for(
+                sample,
+                "cascade",
+                history=config.history,
+                horizon=config.horizon,
+                window_start=start,
+                partial=config.partial_targets,
+                risk=risk,
+            )["events"]
+            positive = int(target.values[target.mask].sum())
+            valid = int(target.mask.sum())
+            row.update(
+                positive=positive,
+                negative=valid - positive,
+                unknown=target.values.numel() - valid,
+                windows=1,
+                windows_with_labels=int(valid > 0),
+            )
+        by_episode[sample.id] = dict(row)
+        labels.update(row)
+    report.update(
+        cascade_labels=dict(labels),
+        cascade_labels_by_episode=by_episode,
+        cascade_positive_episodes=sum(
+            row.get("positive", 0) > 0 for row in by_episode.values()
+        ),
+        cascade_episodes_with_labels=sum(
+            row.get("windows_with_labels", 0) > 0 for row in by_episode.values()
+        ),
+    )
     write_json(args.workspace / "audit.json", report)
     if args.cascade_epochs:
-        config = read_config(configs / "cascade-research.yaml").model_copy(
-            update={"epochs": args.cascade_epochs}
-        )
-        path, experiment = run(
-            args.workspace, version, config, run_id="cascade-archive"
-        )
-        report.update(
-            cascade_experiment=str(path),
-            cascade_evaluation=experiment["cascade_evaluation"],
-        )
+        config = config.model_copy(update={"epochs": args.cascade_epochs})
+        try:
+            path, experiment = run(
+                args.workspace, version, config, run_id="cascade-archive"
+            )
+        except ValueError as error:
+            if "partition has no eligible windows" not in str(error):
+                raise
+            report["cascade_partition_error"] = str(error)
+        else:
+            report.update(
+                cascade_experiment=str(path),
+                cascade_evaluation=experiment["cascade_evaluation"],
+                cascade_split={
+                    key: len(experiment["split"][key])
+                    for key in ("train", "validation", "test")
+                },
+            )
         write_json(args.workspace / "audit.json", report)
     print(args.workspace / "audit.json")
 

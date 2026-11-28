@@ -23,7 +23,13 @@ def independent_opportunities(rows):
     """Use shortest available lead once per event or exact negative interval."""
     chosen = {}
     for row in _valid(rows):
-        prefix = row["episode_id"], row["entity_id"], row["time_axis"]
+        prefix = (
+            row.get("network_case"),
+            row.get("operating_condition"),
+            row["episode_id"],
+            row["entity_id"],
+            row["time_axis"],
+        )
         end = row.get("journal_step", row["time_s"])
         keys = (
             [(prefix, "event", event) for event in row["event_ids"]]
@@ -33,14 +39,36 @@ def independent_opportunities(rows):
         if not keys:
             raise ValueError("positive event label has no physical event provenance")
         for key in keys:
-            rank = (end - row["input_end"], end, row["window_id"])
+            event = key[-1] if row["target"] else None
+            coordinate = row.get("event_coordinates", {}).get(event)
+            if event is not None and coordinate is None:
+                raise ValueError(
+                    "positive event opportunity requires its recorded coordinate"
+                )
+            if coordinate is not None and not row["target_start"] < coordinate <= end:
+                raise ValueError("event coordinate lies outside prediction interval")
+            rank = (
+                (coordinate if coordinate is not None else end) - row["input_end"],
+                end,
+                row["window_id"],
+            )
             if key not in chosen or rank < chosen[key][0]:
-                chosen[key] = rank, row
+                selected = (
+                    {**row, "event_coordinate": coordinate, "lead": rank[0]}
+                    if event
+                    else row
+                )
+                chosen[key] = rank, selected
     return [row for _, row in chosen.values()]
 
 
 def choose_threshold(validation):
-    rows = independent_opportunities(validation)
+    return _threshold(
+        independent_opportunities(validation), "validation_unique_opportunities_max_f1"
+    )
+
+
+def _threshold(rows, selection):
     if {row["target"] for row in rows} != {0, 1}:
         return 0.5, "fixed_default_validation_lacks_both_classes"
     p = np.asarray([r["prediction"] for r in rows], dtype=float)
@@ -49,7 +77,24 @@ def choose_threshold(validation):
     p, y = p[order], y[order]
     ends = np.r_[np.flatnonzero(np.diff(p)), len(p) - 1]
     f1 = 2 * np.cumsum(y)[ends] / (1 + ends + y.sum())
-    return float(p[ends[np.argmax(f1)]]), "validation_unique_opportunities_max_f1"
+    return float(p[ends[np.argmax(f1)]]), selection
+
+
+def fault_operating_point(validation):
+    return _threshold(_valid(validation), "validation_fault_labels_max_f1")
+
+
+def fault_prediction_report(test, operating_point):
+    threshold, selection = operating_point
+    rows = _valid(test)
+    return {
+        "fixed_threshold": 0.5,
+        "validation_threshold": threshold,
+        "threshold_selection": selection,
+        "unknown": len(test) - len(rows),
+        "fixed_metrics": _scores(rows),
+        "validation_threshold_metrics": _scores(rows, threshold=threshold),
+    }
 
 
 def criticality_report(predictions, samples):
@@ -79,8 +124,10 @@ def criticality_report(predictions, samples):
     return {"by_network_condition_and_baseline": reports, "macro": macro}
 
 
-def event_report(test, validation, training):
-    threshold, selection = choose_threshold(validation)
+def event_report(test, validation, training, *, operating_point=None):
+    threshold, selection = (
+        operating_point if operating_point is not None else choose_threshold(validation)
+    )
     windows = _valid(test)
     independent = independent_opportunities(test)
     by_episode = defaultdict(list)
@@ -133,6 +180,8 @@ def event_report(test, validation, training):
         "unknown_line_time_labels": len(test) - len(windows),
         "line_time_positive_fraction": labels[True] / len(windows) if windows else None,
         "independent_opportunity_count": len(independent),
+        "deduplicated_opportunity_count": len(independent),
+        "statistical_unit": "episode or prospectively independent scenario; opportunity rows remain correlated",
         "minimum_support_check": "insufficient" if reasons else "met",
         "insufficiency": reasons,
         "window_metrics": _scores(windows, threshold=threshold),

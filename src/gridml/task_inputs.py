@@ -1,9 +1,39 @@
 """Task-specific interpretation of canonical observations without reading raw simulator files."""
 
-from .domain import BusInput, Sample, device_state
+from .domain import BusInput, Power, Sample, device_state
+from .event_inputs import event_kind_issue
 from .operating import operating_topology_issue, resolve_operating
 
 PF_STAGES = {"ac_pf_input": "ac_pf", "verification_pf_input": "verification_pf"}
+
+
+def fixed_pf_modes(case, result, states):
+    return all(
+        row.effective_kind in {None, bus.kind}
+        for bus in case.buses
+        if device_state(bus, states).in_service and (row := result.buses.get(bus.id))
+    )
+
+
+def pf_exogenous_input(sample: Sample) -> Sample:
+    """Remove solver guesses/free controls, preserving separate generator schedules."""
+    condition = sample.condition
+    bus_modes = {bus.id: bus.kind for bus in sample.case.buses}
+    dispatch = {}
+    for generator in sample.case.generators:
+        mode = bus_modes[generator.bus]
+        known = condition.dispatch.get(generator.id)
+        if (
+            known
+            and device_state(generator, condition.states).in_service
+            and mode in {"PV", "PQ"}
+        ):
+            dispatch[generator.id] = Power(
+                p_mw=known.p_mw, q_mvar=known.q_mvar if mode == "PQ" else None
+            )
+    return sample.model_copy(
+        update={"condition": condition.model_copy(update={"dispatch": dispatch})}
+    )
 
 
 def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
@@ -98,17 +128,24 @@ def power_flow_view(sample: Sample, *, use_reference: bool = True) -> Sample:
 
 
 def event_quality(sample: Sample) -> tuple[str, ...]:
-    unknown = (
-        ["unknown_event_kind"]
-        if sample.trajectory
-        and any(
-            event.kind in {"unknown", "unknown_protection"}
-            for event in sample.trajectory.events
+    kinds = {
+        d.id: kind
+        for kind, devices in (
+            ("bus", sample.case.buses),
+            ("branch", sample.case.branches),
+            ("generator", sample.case.generators),
+            ("load", sample.case.loads),
+            ("shunt", sample.case.shunts),
         )
-        else []
-    )
+        for d in devices
+    }
+    unknown = [
+        issue
+        for event in (sample.trajectory.events if sample.trajectory else ())
+        if (issue := event_kind_issue(event, kinds.get(event.device_id)))
+    ]
     if not sample.simulation:
-        return tuple(unknown)
+        return tuple(sorted(set(unknown)))
     flags = sample.simulation.quality_flags
     reasons = unknown + [
         flag
@@ -136,44 +173,98 @@ def event_quality(sample: Sample) -> tuple[str, ...]:
     return tuple(sorted(set(reasons)))
 
 
-def fault_input_view(sample, context="as_recorded"):
+def fault_input_frame(sample, context="as_recorded", *, post_input="topology"):
     if not sample.trajectory:
         if context != "as_recorded" and sample.groups.get("fault_context") != context:
             raise ValueError(f"no attested operating input for {context}")
-        return sample
-    if context != "as_recorded":
-        stage = (
-            "pre_operating_point" if context == "pre_contingency" else "after_initial"
-        )
-        points = [f for f in sample.trajectory.frames if f.stage == stage]
-        if not sample.initial_fault or len(points) != 1:
+        if post_input == "solved":
             raise ValueError(
-                f"{context} requires the recorded initial disturbance and one {stage} frame"
+                "solved post-contingency input requires an observed trajectory"
             )
-        frame = points[0]
-        return sample.model_copy(
-            update={
-                "condition": sample.condition.model_copy(
-                    update={
-                        "time_s": frame.time_s,
-                        "states": sample.condition.states | frame.states,
-                    }
-                )
-            }
+        return None
+    frames = sample.trajectory.frames
+    if context == "as_recorded":
+        return next(
+            (
+                frame
+                for frame in reversed(frames)
+                if frame.time_s <= sample.condition.time_s
+            ),
+            None,
         )
-    frame = next(
-        (
-            item
-            for item in reversed(sample.trajectory.frames)
-            if item.time_s <= sample.condition.time_s
-        ),
-        None,
-    )
+    stage = "pre_operating_point" if context == "pre_contingency" else "after_initial"
+    points = [f for f in frames if f.stage == stage]
+    if not sample.initial_fault or len(points) != 1:
+        raise ValueError(
+            f"{context} requires the recorded initial disturbance and one {stage} frame"
+        )
+    initial = points[0]
+    if post_input != "solved":
+        return initial
+    initial_states = sample.condition.states | initial.states
+    inventory = sample.case.devices
+    active = {d.id for d in inventory if device_state(d, initial_states).in_service}
+    if (
+        set(sample.initial_fault.device_ids) & active
+        or not sample.initial_fault.device_ids
+    ):
+        raise ValueError(
+            "post-contingency status does not confirm the initial disturbance"
+        )
+    event_cutoffs = [
+        e.time_s for e in sample.trajectory.events if e.time_s > initial.time_s
+    ]
+    next_action = min(event_cutoffs, default=float("inf"))
+    for frame in frames:
+        if frame.time_s < initial.time_s:
+            continue
+        if frame.time_s >= next_action:
+            break
+        if (
+            frame.stage not in {"after_initial", "ac_pf", "verification_pf"}
+            or frame.converged is not True
+        ):
+            continue
+        states = sample.condition.states | frame.states
+        if any(
+            device_state(d, states) != device_state(d, initial_states)
+            for d in inventory
+        ):
+            break
+        if frame.observed_devices is None or not active <= set(frame.observed_devices):
+            continue
+        if any(
+            (row := frame.buses.get(d.id)) is None
+            or any(v is None for v in (row.vm_pu, row.va_rad, row.p_mw, row.q_mvar))
+            or row.vm_pu <= 0
+            for d in sample.case.buses
+            if d.id in active
+        ):
+            continue
+        if all(
+            (row := values.get(d.id)) is not None
+            and row.p_mw is not None
+            and row.q_mvar is not None
+            for devices, values in (
+                (sample.case.generators, frame.generators),
+                (sample.case.loads, frame.loads),
+            )
+            for d in devices
+            if d.id in active
+        ):
+            return frame
+    raise ValueError("no complete solved post-contingency state before the next event")
+
+
+def fault_input_view(sample, context="as_recorded", *, post_input="topology"):
+    frame = fault_input_frame(sample, context, post_input=post_input)
     if frame is None:
         return sample
-    states = sample.condition.states | frame.states
+    updates = {"states": sample.condition.states | frame.states}
+    if context != "as_recorded":
+        updates["time_s"] = frame.time_s
     return sample.model_copy(
-        update={"condition": sample.condition.model_copy(update={"states": states})}
+        update={"condition": sample.condition.model_copy(update=updates)}
     )
 
 
@@ -183,6 +274,15 @@ def power_flow_eligibility(sample):
     if issue:
         return "unsuitable", issue
     reference = sample.snapshot
+    if (
+        reference is not None
+        and reference.converged is True
+        and not fixed_pf_modes(sample.case, reference, sample.condition.states)
+    ):
+        return (
+            "unsuitable",
+            "unsupported PF bus mode transition (including PV/PQ or Slack)",
+        )
     if reference is not None and reference.converged is False:
         return "unsuitable", "known nonconverged PF"
     if (

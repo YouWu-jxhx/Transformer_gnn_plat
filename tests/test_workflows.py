@@ -95,7 +95,13 @@ def test_resume_exact_and_same_split_for_comparison(tmp_path):
         for x in report["runs"]
     ]
     assert len(report["runs"]) == 4 and all(split == splits[0] for split in splits)
-    assert report["test_loss"]["mlp"]["confidence_95_t"] is not None
+    assert report["validation_loss"]["mlp"]["seed_mean_interval_95_t"] is not None
+    assert report["selection_partition"] == "validation"
+    chosen = report["test_evaluation"]["run_id"]
+    assert chosen == report["selected"]["run_id"]
+    for row in report["runs"]:
+        experiment = read(tmp_path / "experiments" / row["run_id"] / "experiment.json")
+        assert ("test_metrics" in experiment) == (row["run_id"] == chosen)
 
 
 def test_unseen_values_do_not_refit_preprocessing():

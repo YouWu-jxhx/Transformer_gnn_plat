@@ -317,6 +317,8 @@ class CriticalityEvidence(Record):
     intervention_offset: float = Field(ge=0)
     initial_disturbance: tuple[str, ...]
     condition_fingerprint: NonEmptyStr
+    pre_history_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    outage_confirmed_at: float | None = Field(default=None, ge=0)
 
 
 class PowerFlowProvenance(Record):

@@ -209,6 +209,7 @@ def describe_split(entries, split, group_key=None, *, axis="seconds"):
         "installed_structure",
         "network_size",
         "operating_condition",
+        "operating_input",
         "initial_fault",
         "episode",
         "source_group",

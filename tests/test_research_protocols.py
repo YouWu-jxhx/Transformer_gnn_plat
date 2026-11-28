@@ -43,6 +43,7 @@ def _record(episode, target, prediction, lead=1, split=0):
         "input_end": 3 - lead,
         "target_start": 2.0,
         "event_ids": ["trip"] if target else [],
+        "event_coordinates": {"trip": 3.0} if target else {},
         "channel": f"step_{lead}",
         "window_id": f"{episode}-{lead}-{split}",
     }
