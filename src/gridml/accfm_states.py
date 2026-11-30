@@ -114,7 +114,7 @@ class Observations:
                 if key not in self.off
             )
         elif stage in {"action", "action_applied"}:
-            if action == "OL":
+            if action in {"OL", "INT"}:
                 mapped.extend(
                     (key, "branch_trip", True)
                     for key in self.ids("branch", detail["branch_rows"])
@@ -156,7 +156,9 @@ class Observations:
                 EventRecord(
                     id=f"{episode}:{seq}:{index}",
                     kind=kind,
-                    source_kind=action,
+                    source_kind="controlled_intervention"
+                    if action == "INT"
+                    else action,
                     device_id=device_id,
                     time_s=seq,
                     source="AC-CFM",

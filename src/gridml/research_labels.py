@@ -6,7 +6,7 @@ from hashlib import sha256
 from math import sqrt
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from .domain import (
     CriticalityContext,
@@ -20,7 +20,7 @@ from .domain import (
 )
 from .pf_stages import pf_fingerprint
 from .risk import TRIPS, BranchExposure, coordinate_end
-from .task_inputs import event_quality
+from .task_inputs import event_quality, has_controlled_protocol
 
 
 class ExposureProtocol(Record):
@@ -41,8 +41,14 @@ class InterventionPair(Record):
 class ConsequenceProtocol(Record):
     id: NonEmptyStr
     axis: Literal["seconds", "journal_step"]
-    horizon: float = Field(gt=0)
+    horizon: float | None = Field(default=None, gt=0)
     outcome: Literal["ls_total", "cascade_size"]
+
+    @model_validator(mode="after")
+    def check_horizon(self):
+        if self.horizon is None and self.axis != "journal_step":
+            raise ValueError("seconds require a fixed terminal horizon")
+        return self
 
 
 def _horizon(sample, axis, width, *, terminal=False):
@@ -56,11 +62,21 @@ def _horizon(sample, axis, width, *, terminal=False):
         or trajectory.time_axis != axis
     ):
         return None
+    start = trajectory.frames[0].time_s
+    last = trajectory.terminal if terminal else trajectory.frames[-1]
+    if width is None:
+        ledger = trajectory.event_coverage
+        if (
+            terminal
+            and last
+            and ledger
+            and ledger.start <= start <= last.time_s <= ledger.end
+        ):
+            return start, last.time_s, trajectory.frames
+        return None
     if axis == "journal_step" and width != int(width):
         raise ValueError("journal window must consist of whole steps")
-    start = trajectory.frames[0].time_s
     end = coordinate_end(start, width, axis)
-    last = trajectory.terminal if terminal else trajectory.frames[-1]
     if last is None or (last.time_s != end if terminal else last.time_s < end):
         return None
     frames = tuple(frame for frame in trajectory.frames if frame.time_s <= end)
@@ -148,6 +164,9 @@ def aggregate_susceptibility(samples, protocol: ExposureProtocol):
     seen_episodes, seen_design = {}, {}
     protocol_by_condition = {}
     for sample in sorted(samples, key=lambda row: row.id):
+        if has_controlled_protocol(sample):
+            exclusions["controlled_protocol"] += 1
+            continue
         interval = _horizon(sample, protocol.axis, protocol.window)
         if interval is None or sample.initial_fault is None:
             exclusions["incomplete_or_unverified"] += 1
@@ -246,6 +265,64 @@ def _controlled(event):
     return event.source_kind == "controlled_intervention"
 
 
+def accfm_intervention_pair(baseline, intervention):
+    """Identify a signed, physically assessed AC-CFM pair at its native checkpoint."""
+    a, b = baseline.simulation, intervention.simulation
+    if (
+        not a
+        or not b
+        or a.simulator != "AC-CFM"
+        or b.simulator != "AC-CFM"
+        or a.observation_version != 5
+        or b.observation_version != 5
+        or not baseline.trajectory
+        or not intervention.trajectory
+        or not a.plan_sha256
+        or a.plan_sha256 != b.plan_sha256
+        or a.seed != b.seed
+    ):
+        raise ValueError("AC-CFM intervention trials need one frozen plan and seed")
+    control = a.configuration.get("intervention")
+    opened = b.configuration.get("intervention")
+    fields = ("branch_id", "branch_row", "generation", "checkpoint")
+    if (
+        not isinstance(control, dict)
+        or not isinstance(opened, dict)
+        or any(key not in control or control[key] != opened.get(key) for key in fields)
+        or type(control.get("checkpoint")) is not int
+        or control["checkpoint"] < 1
+        or (control.get("mode"), opened.get("mode")) != ("control", "open")
+        or (a.summary.get("intervention_status"), b.summary.get("intervention_status"))
+        != ("checkpoint_reached", "applied")
+    ):
+        raise ValueError("AC-CFM trials lack the same recorded intervention checkpoint")
+    if (
+        control.get("checkpoint_matches_pf") is not True
+        or opened.get("checkpoint_matches_pf") is not True
+    ):
+        raise ValueError(
+            "AC-CFM checkpoint differs from the last same-island solved PF"
+        )
+    if any(
+        not row.terminal_audit
+        or row.terminal_audit.get("status") not in {"feasible", "deenergized"}
+        or row.summary.get("has_solver_failure") is not False
+        for row in (a, b)
+    ):
+        raise ValueError(
+            "AC-CFM pair has a solver failure or unaccepted electrical terminal state"
+        )
+    return InterventionPair(
+        baseline_id=baseline.id,
+        intervention_id=intervention.id,
+        branch_id=control["branch_id"],
+        intervention_source="AC-CFM",
+        intervention_offset=control["checkpoint"]
+        + 1
+        - baseline.trajectory.frames[0].time_s,
+    )
+
+
 def _external(event):
     return event.kind.startswith("external_") or (event.source_kind or "").startswith(
         "external_"
@@ -332,13 +409,19 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             raise ValueError(
                 "criticality pair initial disturbances differ or are unknown"
             )
+        if protocol.horizon is None and pair != accfm_intervention_pair(
+            base, alternative
+        ):
+            raise ValueError(
+                "cascade absorption needs the confirmed AC-CFM intervention pair"
+            )
         intervals = [
             _horizon(row, protocol.axis, protocol.horizon, terminal=True)
             for row in (base, alternative)
         ]
         if not all(intervals) or base.trajectory.id == alternative.trajectory.id:
             raise ValueError(
-                "criticality pair needs separate, complete outcomes with a common terminal horizon"
+                "criticality pair needs separate, complete outcomes under the terminal protocol"
             )
         sims = [row.simulation for row in (base, alternative)]
         a, b = sims
@@ -349,7 +432,10 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             _simulation_rules(b),
         ):
             raise ValueError("criticality pair trial protocol or seed differs")
-        if not pair.intervention_offset < protocol.horizon or pair.branch_id in initial:
+        if (
+            protocol.horizon is not None
+            and not pair.intervention_offset < protocol.horizon
+        ) or pair.branch_id in initial:
             raise ValueError(
                 "controlled intervention must be subsequent to the shared disturbance and before outcome"
             )
@@ -460,6 +546,7 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             consequence=protocol.outcome,
             time_axis=protocol.axis,
             window=protocol.horizon,
+            terminal_rule="cascade_absorption" if protocol.horizon is None else None,
         )
         result.append(
             _labeled(

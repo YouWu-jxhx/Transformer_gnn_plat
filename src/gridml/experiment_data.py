@@ -49,6 +49,7 @@ from .task_inputs import (
     event_quality,
     fault_input_frame,
     fault_input_view,
+    has_controlled_protocol,
     pf_exogenous_input,
     power_flow_eligibility,
     power_flow_view,
@@ -465,6 +466,8 @@ def _quality_rejection(sample, config):
         ):
             return "AC PF labels require a converged reference snapshot: " + reason
     if config.task in {"cascade", "fault_prediction"}:
+        if has_controlled_protocol(sample):
+            return "controlled trials require a separate consequence protocol"
         issues = event_quality(sample)
         if issues and not config.allow_unverified_events:
             return ", ".join(issues)

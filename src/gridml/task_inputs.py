@@ -148,6 +148,19 @@ def power_flow_view(
     return sample
 
 
+def has_controlled_protocol(sample: Sample) -> bool:
+    return bool(
+        (sample.simulation and sample.simulation.configuration.get("intervention"))
+        or (
+            sample.trajectory
+            and any(
+                e.source_kind == "controlled_intervention"
+                for e in sample.trajectory.events
+            )
+        )
+    )
+
+
 def event_quality(sample: Sample) -> tuple[str, ...]:
     kinds = {
         d.id: kind

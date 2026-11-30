@@ -141,15 +141,20 @@ def _frozen_pre(path, digest):
 def _effective_actions(journal, revision, *, complete):
     """Separate device writes from the diagram edges that record them."""
     actions, pending = {}, {}
+    committed = (
+        {**COMMITTED_ACTIONS, "INT": "branch_rows"}
+        if revision >= 5
+        else COMMITTED_ACTIONS
+    )
     for index, row in enumerate(journal):
         stage, detail = row["stage"], row["detail"]
         if stage not in {"action", "action_applied"}:
             continue
         kind = detail.get("type")
         coordinate = row["sequence"]
-        if revision >= 4 and kind in COMMITTED_ACTIONS:
+        if revision >= 4 and kind in committed:
             key = (row["generation"], row["local_depth"], row["graph_parent"], kind)
-            field = COMMITTED_ACTIONS[kind]
+            field = committed[kind]
             if stage == "action_applied":
                 if key in pending:
                     raise ValueError("duplicate AC-CFM action write")
@@ -184,6 +189,103 @@ def _effective_actions(journal, revision, *, complete):
     return actions
 
 
+def _intervention(meta, case, journal, actions, matrix_sets):
+    requested = meta["scenario"].get("intervention")
+    checkpoints = [row for row in journal if row["stage"] == "intervention_checkpoint"]
+    openings = [
+        row
+        for group in actions.values()
+        for row in group
+        if row["detail"]["type"] == "INT"
+    ]
+    status = meta["summary"]["intervention_status"]
+    if not requested:
+        if checkpoints or openings or status != "not_requested":
+            raise ValueError("unrequested AC-CFM intervention")
+        return None
+    if status in {"not_reached", "invalid_input"}:
+        if checkpoints or openings:
+            raise ValueError("unperformed AC-CFM intervention has switch evidence")
+        return requested
+    if len(checkpoints) != 1 or status not in {"checkpoint_reached", "applied"}:
+        raise ValueError("AC-CFM intervention needs one post-protection checkpoint")
+    checkpoint = checkpoints[0]
+    seq = checkpoint["sequence"]
+    target = row_ids(requested["branch_row"], len(case.branches))
+    mode = requested["mode"]
+    if (
+        len(target) != 1
+        or checkpoint["generation"] != requested["generation"]
+        or checkpoint["detail"]["branch_rows"] != requested["branch_row"]
+        or seq < 2
+        or journal[seq - 2]["stage"] != "after_actions"
+        or (mode, status, len(openings))
+        not in {("control", "checkpoint_reached", 0), ("open", "applied", 1)}
+    ):
+        raise ValueError("AC-CFM intervention does not match the frozen instruction")
+    boundary = [journal[seq - 2], *openings]
+    scope = (
+        "generation",
+        "local_depth",
+        "graph_parent",
+        "bus_rows",
+        "gen_rows",
+        "branch_rows",
+    )
+    if any(row[key] != checkpoint[key] for row in boundary for key in scope):
+        raise ValueError("AC-CFM intervention changed island scope")
+    if openings and (
+        openings[0]["sequence"] != seq + 1
+        or openings[0]["detail"]["branch_rows"] != requested["branch_row"]
+    ):
+        raise ValueError("AC-CFM opening did not immediately follow its checkpoint")
+    checkpoint_matches_pf = False
+    if matrix_sets:
+        local = row_ids(checkpoint["branch_rows"], len(case.branches))
+        if target[0] not in local:
+            raise ValueError("AC-CFM intervention branch absent from its island")
+        i = local.index(target[0])
+        if matrix_sets["branch"][seq - 1][i, 10] != 1:
+            raise ValueError("AC-CFM intervention branch was not online")
+        for kind, snapshots in matrix_sets.items():
+            pre = snapshots[seq - 1]
+            if not np.array_equal(pre, snapshots[seq - 2], equal_nan=True):
+                raise ValueError("AC-CFM checkpoint changed the preceding state")
+            if openings:
+                expected = pre.copy()
+                if kind == "branch":
+                    expected[i, [10, 13, 14, 15, 16]] = 0
+                if not np.array_equal(expected, snapshots[seq], equal_nan=True):
+                    raise ValueError(
+                        "AC-CFM intervention state does not match the branch opening"
+                    )
+        pf = next(
+            (
+                row
+                for row in reversed(journal[: seq - 1])
+                if row["stage"] in PF_RETURNS
+                and all(row[key] == checkpoint[key] for key in scope)
+            ),
+            None,
+        )
+        checkpoint_matches_pf = bool(
+            pf
+            and pf["detail"]["success"]
+            and all(
+                np.array_equal(
+                    snapshots[seq - 1], snapshots[pf["sequence"] - 1], equal_nan=True
+                )
+                for snapshots in matrix_sets.values()
+            )
+        )
+    return {
+        **requested,
+        "branch_id": case.branches[target[0]].id,
+        "checkpoint": seq,
+        "checkpoint_matches_pf": checkpoint_matches_pf,
+    }
+
+
 @dataclass(frozen=True)
 class AcCfmAdapter:
     frequency_hz: float
@@ -211,7 +313,7 @@ class AcCfmAdapter:
         folder = _folder(path)
         meta = _json(folder / "metadata.json")
         revision = meta.get("observations_version", 1)
-        if meta["schema_version"] not in {1, 2} or revision not in {1, 2, 3, 4}:
+        if meta["schema_version"] not in {1, 2} or revision not in {1, 2, 3, 4, 5}:
             raise ValueError("unsupported AC-CFM schema or observation version")
         if any(
             meta["columns_1based"].get(name) != columns
@@ -289,6 +391,8 @@ class AcCfmAdapter:
         if not any(row["stage"] == "after_initial" for row in journal):
             flags.append("missing_after_initial")
         known_actions = {"OL", "OFGS", "ULGT", "XL", "UFLS", "UVLS", "VC", "SH", "OPF"}
+        if revision >= 5:
+            known_actions.add("INT")
         unknown = {
             row["detail"].get("type", "missing")
             for row in journal
@@ -315,6 +419,11 @@ class AcCfmAdapter:
         events = []
         mapped_actions = _effective_actions(
             journal, revision, complete=meta["result_available"]
+        )
+        intervention = (
+            _intervention(meta, case, journal, mapped_actions, matrix_sets)
+            if revision >= 5
+            else None
         )
         for row in journal:
             seq = row["sequence"]
@@ -389,6 +498,35 @@ class AcCfmAdapter:
                 )
             }
         )
+        if intervention:
+            config["intervention"] = intervention
+        if revision >= 5 and available:
+            ledger = meta["ledger"]["branch"]
+            controlled = row_ids(ledger["controlled_rows"], len(case.branches))
+            initial_off = set(
+                row_ids(meta["initial"]["branch_rows"], len(case.branches))
+            )
+            secondary = set(
+                np.flatnonzero(
+                    (data["pre_branch"][:, 10] > 0) & (data["branch"][:, 10] == 0)
+                )
+            )
+            secondary -= initial_off
+            assigned = summary["intervention_status"] == "applied"
+            if (
+                controlled
+                != (
+                    row_ids(intervention["branch_row"], len(case.branches))
+                    if assigned
+                    else []
+                )
+                or summary["n_secondary"] != len(secondary)
+                or not set(controlled) <= secondary
+            ):
+                raise ValueError(
+                    "AC-CFM controlled outage ledger disagrees with final status"
+                )
+            outcomes["cascade_size"] = len(secondary) - len(controlled)
         coverage = (
             EventLedgerCoverage(start=0, end=len(journal))
             if (
