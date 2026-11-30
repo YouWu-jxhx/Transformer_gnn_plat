@@ -2,6 +2,8 @@ task: cascade
 model: event_temporal
 temporal_spatial: edge_gnn
 event_device_features: true
+temporal_branch_ratings: true
+min_event_class_groups: 2
 strategy: initial_fault
 temporal_axis: journal_step
 history: 8

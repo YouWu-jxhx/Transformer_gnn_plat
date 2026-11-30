@@ -1,0 +1,8 @@
+task: criticality
+model: edge_gnn
+strategy: operating_condition
+criticality_context_features: true
+physical_features: true
+quality_policy: exclude
+epochs: 16
+description: Intervention consequence conditioned on the pre-intervention state

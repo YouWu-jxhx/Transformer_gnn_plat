@@ -512,7 +512,7 @@ class History:
 
 
 def temporal_graph(
-    sample: Sample, history: int, *, start=0, dynamic=False, cache=None
+    sample: Sample, history: int, *, start=0, dynamic=False, ratings=False, cache=None
 ) -> History:
     if (
         sample.trajectory is None
@@ -529,6 +529,12 @@ def temporal_graph(
             graph = static_graph(sample, frame=frame)
             if dynamic:
                 _add_dynamic_features(graph.data, sample, frame)
+            if ratings:
+                values = graph.data.rate_pu[:, None]
+                known = graph.data.rate_known[:, None]
+                graph.data.branch_attr = torch.cat(
+                    (graph.data.branch_attr, values, known), dim=1
+                )
             if cache is not None:
                 cache[index] = graph
         graphs.append(graph)

@@ -27,6 +27,12 @@ from .domain import (
     Power,
     Sample,
     Shunt,
+    ShuntAdmittance,
+)
+from .pf_conditions import (
+    fixed_generator_channels,
+    fixed_pf_modes,
+    reference_control_issue,
 )
 
 
@@ -152,7 +158,13 @@ class MatpowerAdapter:
                 r_pu=row[2],
                 x_pu=row[3],
                 b_pu=row[4],
-                rate_mva=row[5] or None,
+                rate_mva=row[5] if row[5] and math.isfinite(row[5]) else None,
+                angle_min_rad=math.radians(row[11])
+                if row[11] > -360 and (row[11] or row[12])
+                else None,
+                angle_max_rad=math.radians(row[12])
+                if row[12] < 360 and (row[11] or row[12])
+                else None,
                 tap=row[8] or 1,
                 shift_rad=math.radians(row[9]),
                 in_service=row[10] > 0,
@@ -166,11 +178,11 @@ class MatpowerAdapter:
                 origin=origin(f"gen-row:{i}"),
                 bus=_bus_id(row[0]),
                 in_service=row[7] > 0,
-                pmin_mw=row[9],
+                pmin_mw=row[9] if math.isfinite(row[9]) else None,
                 vm_set_pu=float(row[5]) if row[5] > 0 else None,
-                pmax_mw=row[8],
-                qmin_mvar=row[4],
-                qmax_mvar=row[3],
+                pmax_mw=row[8] if math.isfinite(row[8]) else None,
+                qmin_mvar=row[4] if math.isfinite(row[4]) else None,
+                qmax_mvar=row[3] if math.isfinite(row[3]) else None,
             )
             for i, row in enumerate(generator_rows, 1)
         )
@@ -233,21 +245,28 @@ class MatpowerAdapter:
                 else None,
                 va_set_rad=bus.reference_rad if bus.kind == "Slack" else None,
             )
+        by_bus = {bus.id: bus.kind for bus in buses}
+        dispatch, vg, raw_power = {}, {}, {}
+        online_counts = {}
+        for gen, row in zip(generators, generator_rows, strict=True):
+            if not gen.in_service:
+                continue
+            index = online_counts.get(gen.bus, 0)
+            online_counts[gen.bus] = index + 1
+            fix_p, fix_q = fixed_generator_channels(by_bus[gen.bus], index)
+            raw_power[gen.id] = Power(p_mw=row[1], q_mvar=row[2])
+            dispatch[gen.id] = Power(
+                p_mw=row[1] if fix_p else None, q_mvar=row[2] if fix_q else None
+            )
+            if row[5] > 0:
+                vg[gen.id] = row[5]
         condition = OperatingCondition(
             id=case_id,
             time_s=0,
             buses=external_buses,
             load={load.id: Power(p_mw=load.p_mw, q_mvar=load.q_mvar) for load in loads},
-            dispatch={
-                gen.id: Power(
-                    p_mw=row[1] if external_buses[gen.bus].p_mw is not None else None,
-                    q_mvar=row[2]
-                    if external_buses[gen.bus].q_mvar is not None
-                    else None,
-                )
-                for gen, row in zip(generators, generator_rows, strict=True)
-                if gen.in_service
-            },
+            dispatch=dispatch,
+            generator_voltage_setpoints=vg,
         )
         if self.solved and result is None:
             raise ValueError(
@@ -316,7 +335,42 @@ class MatpowerAdapter:
                     for branch, row in zip(branches, solved_branch, strict=True)
                 },
                 generators=gen_power,
+                loads=condition.load,
+                shunt_admittances={
+                    shunt.id: ShuntAdmittance(g_pu=shunt.g_pu, b_pu=shunt.b_pu)
+                    for shunt in shunts
+                },
+                voltage_setpoints={
+                    key: controls.vm_set_pu
+                    for key, controls in external_buses.items()
+                    if controls.vm_set_pu is not None
+                },
+                generator_voltage_setpoints=vg,
             )
+            if snapshot.converged:
+                if not fixed_pf_modes(case, snapshot, condition.states):
+                    raise ValueError(
+                        "unsupported PF bus mode transition in MATPOWER pair"
+                    )
+                inputs = snapshot.model_copy(
+                    update={
+                        "buses": {
+                            key: BusState(
+                                p_mw=controls.p_mw,
+                                q_mvar=controls.q_mvar,
+                                va_rad=controls.va_set_rad,
+                            )
+                            for key, controls in external_buses.items()
+                        },
+                        "generators": raw_power,
+                    }
+                )
+                if issue := reference_control_issue(
+                    inputs, snapshot, case, condition.states
+                ):
+                    raise ValueError(
+                        f"MATPOWER PF input and solution disagree: {issue}"
+                    )
         groups = {"solver_result_source": result_source} if result_source else {}
         return Sample(
             id=case_id,
@@ -342,7 +396,18 @@ def _rows(values, width, name):
     if not rows.size:
         return np.empty((0, width))
     rows = np.atleast_2d(rows)
-    if rows.ndim != 2 or rows.shape[1] < width or not np.isfinite(rows).all():
+    if rows.ndim != 2 or rows.shape[1] < width:
+        raise ValueError(f"invalid MATPOWER {name} matrix")
+    rows = rows[:, :width]
+    valid = np.isfinite(rows)
+    # MATPOWER accepts unbounded ratings/angles and one-sided generator limits.
+    if name.endswith("branch"):
+        valid[:, (5, 6, 7, 12)] |= np.isposinf(rows[:, (5, 6, 7, 12)])
+        valid[:, 11] |= np.isneginf(rows[:, 11])
+    elif name.endswith("gen"):
+        valid[:, (3, 8)] |= np.isposinf(rows[:, (3, 8)])
+        valid[:, (4, 9)] |= np.isneginf(rows[:, (4, 9)])
+    if not valid.all():
         raise ValueError(f"invalid MATPOWER {name} matrix")
     return rows
 

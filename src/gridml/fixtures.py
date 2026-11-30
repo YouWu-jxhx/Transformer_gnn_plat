@@ -13,6 +13,7 @@ from .domain import (
     BusInput,
     BusState,
     CriticalityEvidence,
+    EventLedgerCoverage,
     EventRecord,
     Generator,
     GridCase,
@@ -221,7 +222,14 @@ def synthetic(index, rng):
         condition=condition,
         measurements=sensors,
         trajectory=Trajectory(
-            id=f"episode:{name}", frames=tuple(frames), events=tuple(events)
+            id=f"episode:{name}",
+            frames=tuple(frames),
+            events=tuple(events),
+            event_coverage=EventLedgerCoverage(
+                start=frames[0].time_s,
+                end=frames[-1].time_s,
+                max_observation_gap_s=1.71,
+            ),
         ),
         criticality_pairs={
             key: CriticalityEvidence(

@@ -45,6 +45,12 @@ def _recorded_devices(frame):
 class BranchExposure:
     def __init__(self, sample):
         self.trajectory = sample.trajectory
+        self.coverage = self.trajectory.event_coverage
+        self.covered_branches = (
+            frozenset(self.coverage.branches)
+            if self.coverage and self.coverage.branches is not None
+            else None
+        )
         frames = self.trajectory.frames
         self.times = tuple(frame.time_s for frame in frames)
         self.buses = {bus.id: bus for bus in sample.case.buses}
@@ -112,6 +118,27 @@ class BranchExposure:
             return None
         if hit is not None:
             return 1.0
-        if complete_ledger and last > first + 1 and self.times[last - 1] == end:
-            return 0.0
-        return None
+        if (
+            not complete_ledger
+            or self.coverage is None
+            or not self.coverage.start <= start < end <= self.coverage.end
+            or (
+                self.covered_branches is not None
+                and branch.id not in self.covered_branches
+            )
+            or last <= first + 1
+            or self.times[last - 1] != end
+        ):
+            return None
+        if self.trajectory.time_axis == "seconds":
+            gap = self.coverage.max_observation_gap_s
+            if gap is None or any(
+                right > coordinate_end(left, gap, "seconds")
+                for left, right in zip(
+                    self.times[first : last - 1],
+                    self.times[first + 1 : last],
+                    strict=True,
+                )
+            ):
+                return None
+        return 0.0

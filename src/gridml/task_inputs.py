@@ -5,19 +5,12 @@ from .event_inputs import event_kind_issue
 from .operating import operating_topology_issue, resolve_operating
 from .pf_conditions import (
     fixed_generator_channels,
+    fixed_pf_modes,
     online_generators,
     reference_control_issue,
 )
 
 PF_STAGES = {"ac_pf_input": "ac_pf", "verification_pf_input": "verification_pf"}
-
-
-def fixed_pf_modes(case, result, states):
-    return all(
-        row.effective_kind in {None, bus.kind}
-        for bus in case.buses
-        if device_state(bus, states).in_service and (row := result.buses.get(bus.id))
-    )
 
 
 def pf_exogenous_input(sample: Sample, *, legacy_slack=False) -> Sample:
@@ -184,6 +177,7 @@ def event_quality(sample: Sample) -> tuple[str, ...]:
             "missing_event_journal",
             "missing_after_initial",
             "incomplete_simulation",
+            "unavailable_frozen_plan",
         }
         or flag.startswith("unmapped_protection_action")
     ]
@@ -265,12 +259,14 @@ def fault_input_frame(
     for frame in frames:
         if frame.time_s < initial.time_s:
             continue
-        if frame.time_s >= next_action:
+        if frame.time_s >= next_action or frame.stage in {
+            "missing_reference",
+            "pf_recovery_required",
+            "before_recovery_opf",
+            "vcls_write",
+        }:
             break
-        if (
-            frame.stage not in {"after_initial", "ac_pf", "verification_pf"}
-            or frame.converged is not True
-        ):
+        if frame.stage not in {"after_initial", "ac_pf"} or frame.converged is not True:
             continue
         states = sample.condition.states | frame.states
         if any(

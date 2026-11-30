@@ -23,8 +23,8 @@ from .task_inputs import (
     power_flow_view,
 )
 
-PF_TARGET_CONTRACT = "fixed_controls_physical_pf_v3"
-FAULT_TARGET_CONTRACT = "contingency_solved_controls_v4"
+PF_TARGET_CONTRACT = "fixed_controls_physical_pf_v4"
+FAULT_TARGET_CONTRACT = "contingency_solved_controls_v5"
 
 Mode = Literal["regression", "binary", "soft_probability", "sequence", "ranking"]
 

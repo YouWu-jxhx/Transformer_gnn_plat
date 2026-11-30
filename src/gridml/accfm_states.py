@@ -113,7 +113,7 @@ class Observations:
                 for key in self.ids("bus", row["bus_rows"])
                 if key not in self.off
             )
-        elif stage == "action":
+        elif stage in {"action", "action_applied"}:
             if action == "OL":
                 mapped.extend(
                     (key, "branch_trip", True)

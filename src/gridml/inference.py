@@ -19,6 +19,7 @@ from .experiment_data import (
 from .observations import observation_coverage
 from .operating import operating_topology_issue
 from .representations import Standardizer
+from .risk import BranchExposure
 from .task_inputs import fault_input_view
 from .tasks import FAULT_TARGET_CONTRACT, PF_TARGET_CONTRACT, task_for
 from .training import CHECKPOINT_FORMAT
@@ -32,6 +33,8 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     context = state["context"]
     contract = context.get("target_contract")
     config = checkpoint_config(context["config"])
+    physical_pf_contracts = {PF_TARGET_CONTRACT, "fixed_controls_physical_pf_v3"}
+    modern_fault_contracts = {FAULT_TARGET_CONTRACT, "contingency_solved_controls_v4"}
     if device == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA was requested but unavailable")
     torch.set_num_threads(config.cpu_threads)
@@ -40,7 +43,7 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
         config.horizon,
         pf_objective=config.pf_objective,
         scales=context.get("target_scales"),
-        legacy_pf_outputs=contract != PF_TARGET_CONTRACT,
+        legacy_pf_outputs=contract not in physical_pf_contracts,
     )
     model = experiment_model(config, task)
     model.load_state_dict(state["model"])
@@ -48,13 +51,14 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
     normalizer = Standardizer.from_parameters(context["preprocessing"])
     samples = DatasetStore(workspace).load(version)
     temporal = config.task == "cascade"
+    excluded_fault = []
     if config.task == "power_flow":
         samples = task_samples(
             samples,
             config,
             inference=True,
             legacy_pf_inputs=contract
-            not in {PF_TARGET_CONTRACT, "fixed_modes_scaled_pf_v2"},
+            not in physical_pf_contracts | {"fixed_modes_scaled_pf_v2"},
             legacy_slack=contract == "fixed_modes_scaled_pf_v2",
         )
         if config.pf_mode == "stages":
@@ -64,20 +68,29 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                 if not operating_topology_issue(s.case, s.condition.states)
             )
     elif config.task == "fault_prediction":
-        samples = tuple(
-            fault_input_view(
-                sample,
-                config.fault_context,
-                post_input=config.fault_post_input,
-                legacy_post_controls=contract != FAULT_TARGET_CONTRACT,
-            )
-            for sample in samples
-        )
-        if any(
-            s.trajectory and s.trajectory.time_axis != config.temporal_axis
-            for s in samples
-        ):
-            raise ValueError("fault inference time axis differs from the checkpoint")
+        admitted = []
+        for sample in samples:
+            try:
+                view = fault_input_view(
+                    sample,
+                    config.fault_context,
+                    post_input=config.fault_post_input,
+                    legacy_post_controls=contract not in modern_fault_contracts,
+                )
+                if (
+                    view.trajectory
+                    and view.trajectory.time_axis != config.temporal_axis
+                ):
+                    raise ValueError(
+                        "fault inference time axis differs from the checkpoint"
+                    )
+            except ValueError as error:
+                if config.quality_policy != "exclude":
+                    raise
+                excluded_fault.append((sample, str(error)))
+            else:
+                admitted.append(view)
+        samples = tuple(admitted)
     elif config.task == "fault_identification" and any(
         s.trajectory and s.trajectory.time_axis != "seconds" for s in samples
     ):
@@ -99,6 +112,27 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                 )
             )
         )
+    for sample, reason in excluded_fault:
+        for branch in sample.case.branches:
+            yield {
+                "sample_id": sample.id,
+                "entity_id": branch.id,
+                "entity_level": "edge",
+                "field": "fault_prediction",
+                "channel": "fault_prediction",
+                "time_axis": config.temporal_axis,
+                "input_end_s": None,
+                "eligible": False,
+                "reason": reason,
+                "prediction": None,
+            }
+    if excluded_fault and not samples:
+        return
+    exposure = {
+        sample.id: BranchExposure(sample)
+        for sample in samples
+        if temporal and sample.trajectory
+    }
     windows = [
         (sample, start)
         for sample in samples
@@ -135,7 +169,7 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                     sample,
                     config,
                     window_start=start,
-                    legacy_post_controls=contract != FAULT_TARGET_CONTRACT,
+                    legacy_post_controls=contract not in modern_fault_contracts,
                 ),
                 normalizer,
                 temporal,
@@ -188,6 +222,10 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                         spec.level == "graph"
                         or device_state(devices[i], states).in_service
                     )
+                    if temporal:
+                        eligible = exposure[sample.id].observed_online(
+                            devices[i], start + config.history - 1
+                        )
                     if field == "loading":
                         eligible = eligible and devices[i].rate_mva is not None
                     for j, label in enumerate(spec.channels):
@@ -225,6 +263,13 @@ def infer(workspace: Path, version: str, checkpoint: Path, *, device: str = "cpu
                                 else {}
                             ),
                             "eligible": eligible,
+                            **(
+                                {
+                                    "reason": "branch or terminal lacks in-service evidence at cutoff"
+                                }
+                                if temporal and not eligible
+                                else {}
+                            ),
                             "prediction": value,
                         }
                 offset += len(ids)

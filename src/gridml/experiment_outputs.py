@@ -115,7 +115,12 @@ def _physics(sample, predictions):
 
 
 def physics_summary(records):
-    limits = {"voltage_limits_pu", "thermal_excess_mva", "generator_limits_mw_mvar"}
+    limits = {
+        "voltage_limits_pu",
+        "thermal_excess_mva",
+        "generator_limits_mw_mvar",
+        "branch_angle_limits_rad",
+    }
     equations = {
         "prediction_value_domain",
         "island_reference_count",
@@ -123,6 +128,9 @@ def physics_summary(records):
         "voltage_setpoint_pu",
         "active_injection_mw",
         "reactive_injection_mvar",
+        "specified_active_injection_mw",
+        "specified_reactive_injection_mvar",
+        "fixed_generator_dispatch_mw_mvar",
         "terminal_flow_mw_mvar",
         "loading_fraction",
     }

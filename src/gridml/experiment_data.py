@@ -1,5 +1,6 @@
 """Standard experiment config and split-aware model input preparation."""
 
+import math
 from dataclasses import replace
 from pathlib import Path
 from typing import Literal
@@ -11,7 +12,7 @@ from pydantic import Field, model_validator
 from .contracts import Batch, EntityOrder, Target
 from .coverage import COVERAGE_FIELDS, window_has_coverage
 from .dataset_audit import topology_key
-from .domain import Record
+from .domain import Record, device_state
 from .interpretability import ProbeSettings
 from .models import build_model
 from .observations import (
@@ -94,7 +95,10 @@ class ExperimentConfig(Record):
     temporal_features: Literal["legacy", "dynamic"] = "dynamic"
     minimum_window_coverage: float = Field(default=0, ge=0, le=1)
     feature_coverage: dict[str, float] = Field(default_factory=dict)
-    temporal_spatial: Literal["graphsage", "edge_gnn"] = "graphsage"
+    temporal_spatial: Literal["graphsage", "edge_gnn", "transformer"] = "graphsage"
+    temporal_branch_ratings: bool = False
+    min_event_class_groups: int = Field(default=0, ge=0)
+    criticality_context_features: bool = False
     event_device_features: bool = False
     quality_policy: Literal["error", "exclude"] = "error"
     require_recorded_states: bool = False
@@ -134,9 +138,24 @@ class ExperimentConfig(Record):
         ):
             raise ValueError("invalid feature_coverage threshold")
         if (
-            self.feature_coverage or self.temporal_spatial != "graphsage"
+            self.feature_coverage
+            or self.temporal_spatial != "graphsage"
+            or self.temporal_branch_ratings
         ) and self.task != "cascade":
             raise ValueError("temporal coverage and encoders require cascade")
+        if self.min_event_class_groups and self.task not in {
+            "cascade",
+            "fault_prediction",
+        }:
+            raise ValueError(
+                "event support thresholds require an event forecasting task"
+            )
+        if self.criticality_context_features and (
+            self.task != "criticality" or self.model == "hetero"
+        ):
+            raise ValueError(
+                "criticality context requires a homogeneous criticality model"
+            )
         if self.event_device_features and self.model != "event_temporal":
             raise ValueError("event device features require event_temporal")
         if self.temporal_axis == "journal_step" and (
@@ -166,7 +185,9 @@ class ExperimentConfig(Record):
             )
         if self.physics is not None and self.task != "power_flow":
             raise ValueError("the AC physics objective requires the power_flow task")
-        if self.model == "transformer" and self.hidden % self.heads:
+        if (
+            self.model == "transformer" or self.temporal_spatial == "transformer"
+        ) and self.hidden % self.heads:
             raise ValueError("hidden must be divisible by heads")
         if self.amp and self.device != "cuda":
             raise ValueError("amp requires cuda")
@@ -318,6 +339,7 @@ def model_example(
             config.history,
             start=window_start,
             dynamic=config.temporal_features == "dynamic",
+            ratings=config.temporal_branch_ratings,
             cache=frame_cache,
         )
     solved = config.task == "fault_prediction" and config.fault_post_input == "solved"
@@ -366,7 +388,61 @@ def model_example(
                 generator_ids=ids["generator"],
             ),
         )
+    if config.criticality_context_features:
+        context = sample.criticality_context
+        if context is None:
+            raise ValueError(
+                "criticality context requires an observed pre-intervention state"
+            )
+        options["frame"] = context.frame
+        graph = static_graph(sample, **options)
+        _add_criticality_features(graph, sample, context)
+        return graph
     return static_graph(sample, **options)
+
+
+def _add_criticality_features(graph, sample, context):
+    frame = context.frame
+    initial = set(context.initial_devices)
+    scope = set(frame.observed_devices or ())
+    states = sample.condition.states | frame.states
+    affected_buses = {
+        d.bus
+        for d in (*sample.case.generators, *sample.case.loads, *sample.case.shunts)
+        if d.id in initial
+    }
+    nodes = []
+    for bus in sample.case.buses:
+        point = (
+            frame.buses.get(bus.id)
+            if bus.id in scope and device_state(bus, states).in_service
+            else None
+        )
+        p, q = (point.p_mw, point.q_mvar) if point else (None, None)
+        nodes.append(
+            (
+                (p or 0) / sample.case.base_mva,
+                (q or 0) / sample.case.base_mva,
+                p is not None,
+                q is not None,
+                bus.id in initial,
+                bus.id in affected_buses,
+            )
+        )
+    edges = [
+        (
+            branch.id in initial,
+            math.log1p(context.intervention_offset),
+            context.axis == "journal_step",
+        )
+        for branch in sample.case.branches
+    ]
+    data = graph.data
+    data.x = torch.cat((data.x, torch.tensor(nodes, dtype=torch.float32)), dim=1)
+    data.branch_attr = torch.cat(
+        (data.branch_attr, torch.tensor(edges, dtype=torch.float32).reshape(-1, 3)),
+        dim=1,
+    )
 
 
 def normalized_example(graph, standardizer, temporal):
@@ -378,6 +454,8 @@ def normalized_example(graph, standardizer, temporal):
 
 
 def _quality_rejection(sample, config):
+    if config.criticality_context_features and sample.criticality_context is None:
+        return "missing observed pre-intervention context"
     if config.task == "power_flow":
         eligibility, reason = power_flow_eligibility(sample)
         if eligibility == "unsuitable":
@@ -667,6 +745,35 @@ def prepare(samples, config, *, diagnostics=None):
         diagnostics["windows_by_sample"] = window_counts
         diagnostics["excluded_windows"] = dropped_windows
 
+    if config.task in {"cascade", "fault_prediction"}:
+        field = "events" if temporal else "fault_prediction"
+        by_id = {entry.id: entry for entry in split_entries}
+        support = {}
+        for part, keys in partitions.items():
+            positives, negatives = set(), set()
+            for key in keys:
+                target = entries[key][1][field]
+                values = target.values[target.mask]
+                entry = by_id[key[0]]
+                group = entry.groups["source_group"]
+                if (values == 1).any():
+                    positives.add(group)
+                if (values == 0).any():
+                    negatives.add(group)
+            support[part] = {
+                "positive_scenarios": len(positives),
+                "negative_scenarios": len(negatives),
+            }
+        if diagnostics is not None:
+            diagnostics["event_support_by_partition"] = support
+        if any(
+            min(counts.values()) < config.min_event_class_groups
+            for counts in support.values()
+        ):
+            raise ValueError(
+                f"insufficient verified event support for each class and partition: {support}"
+            )
+
     training_graphs = {}
     for pair in partitions["train"]:
         graph = entries[pair][0]
@@ -797,8 +904,10 @@ def experiment_model(config, task):
             node_dim=NODE_DIM
             + (2 * DYNAMIC_NODE if config.temporal_features == "dynamic" else 0),
             edge_dim=EDGE_DIM
-            + (2 * DYNAMIC_EDGE if config.temporal_features == "dynamic" else 0),
+            + (2 * DYNAMIC_EDGE if config.temporal_features == "dynamic" else 0)
+            + (2 if config.temporal_branch_ratings else 0),
             hidden=config.hidden,
+            heads=config.heads,
             horizon=config.horizon,
             spatial_kind=config.temporal_spatial,
             **(
@@ -829,11 +938,15 @@ def experiment_model(config, task):
         + bus_obs
         + (PHYSICAL_NODE_DIM if physical else 0)
         + (POST_NODE_DIM if solved else 0)
+        + (6 if config.criticality_context_features else 0)
     )
     return build_model(
         config.model,
         node_dim=dims,
-        edge_dim=EDGE_DIM + branch_obs + (PHYSICAL_EDGE_DIM if physical else 0),
+        edge_dim=EDGE_DIM
+        + branch_obs
+        + (PHYSICAL_EDGE_DIM if physical else 0)
+        + (3 if config.criticality_context_features else 0),
         **(
             {"physical": physical, "observation_width": obs}
             if config.model == "hetero"

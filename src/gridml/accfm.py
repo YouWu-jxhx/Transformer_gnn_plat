@@ -3,14 +3,22 @@
 import hashlib
 import json
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
+import numpy as np
 from scipy.io import loadmat
 
 from .accfm_states import MATRIX_NAMES, Observations, initial_devices, numeric, row_ids
 from .adapters import MatpowerAdapter
 from .data import canonical_bytes, file_sha256
-from .domain import InitialFault, Sample, SimulationProvenance, Trajectory
+from .domain import (
+    EventLedgerCoverage,
+    InitialFault,
+    Sample,
+    SimulationProvenance,
+    Trajectory,
+)
 
 CORE_FILES = ("metadata.json", "events.jsonl", "numeric.mat")
 SIGNED_FILES = ("record.mat", *CORE_FILES, "nodes.csv", "edges.csv")
@@ -30,6 +38,12 @@ COLUMNS = {
     "gen_pq": [2, 3],
 }
 PF_RETURNS = {"ac_pf", "verification_pf"}
+COMMITTED_ACTIONS = {
+    "OL": "branch_rows",
+    "OFGS": "gen_rows",
+    "ULGT": "gen_rows",
+    "UFLS": "bus_rows",
+}
 LOSS_KEYS = (
     "ls_total",
     "lost_mw",
@@ -99,7 +113,75 @@ def _verify(folder, metadata):
         or plan["environment"]["case_sha256"] != metadata["case_sha256"]
     ):
         raise ValueError("AC-CFM plan disagrees with the scenario")
+    if metadata.get("observations_version", 1) >= 3 and any(
+        plan["settings"][key] != metadata[key]
+        for key in ("uvls_per_step", "uvls_max_steps")
+    ):
+        raise ValueError("AC-CFM protection settings disagree with the frozen plan")
+    if (
+        metadata.get("observations_version", 1) >= 4
+        and plan["settings"]["protection_model"] != metadata["protection_model"]
+    ):
+        raise ValueError("AC-CFM protection model disagrees with the frozen plan")
+    if any(
+        plan["config"][key] != metadata[key] for key in ("record_states", "load_scale")
+    ):
+        raise ValueError("AC-CFM exchange configuration differs from the frozen plan")
     return plan
+
+
+@lru_cache(maxsize=4)
+def _frozen_pre(path, digest):
+    # Digest was verified by _verify, and changes invalidate the cached view.
+    return loadmat(path, variable_names=["prepared"], simplify_cells=True)["prepared"][
+        "pre"
+    ]
+
+
+def _effective_actions(journal, revision, *, complete):
+    """Separate device writes from the diagram edges that record them."""
+    actions, pending = {}, {}
+    for index, row in enumerate(journal):
+        stage, detail = row["stage"], row["detail"]
+        if stage not in {"action", "action_applied"}:
+            continue
+        kind = detail.get("type")
+        coordinate = row["sequence"]
+        if revision >= 4 and kind in COMMITTED_ACTIONS:
+            key = (row["generation"], row["local_depth"], row["graph_parent"], kind)
+            field = COMMITTED_ACTIONS[kind]
+            if stage == "action_applied":
+                if key in pending:
+                    raise ValueError("duplicate AC-CFM action write")
+                pending[key] = detail[field]
+            else:
+                if key not in pending or pending.pop(key) != detail[field]:
+                    raise ValueError("AC-CFM graph action lacks its matching write")
+                continue
+        elif stage == "action_applied":
+            raise ValueError("unsupported AC-CFM action write")
+        elif kind == "OL" and index:
+            candidate = journal[index - 1]
+            # Old observers logged the new graph node between BR_STATUS=0 and OL.
+            if (
+                candidate["stage"] == "graph_node"
+                and candidate["graph_parent"] == detail.get("target")
+                and all(
+                    candidate[key] == row[key]
+                    for key in (
+                        "generation",
+                        "local_depth",
+                        "bus_rows",
+                        "gen_rows",
+                        "branch_rows",
+                    )
+                )
+            ):
+                coordinate = candidate["sequence"]
+        actions.setdefault(coordinate, []).append({**row, "sequence": coordinate})
+    if pending and complete:
+        raise ValueError("unpaired AC-CFM action write in a complete run")
+    return actions
 
 
 @dataclass(frozen=True)
@@ -128,9 +210,8 @@ class AcCfmAdapter:
     def load(self, path: Path) -> tuple[Sample, ...]:
         folder = _folder(path)
         meta = _json(folder / "metadata.json")
-        if meta["schema_version"] not in {1, 2} or meta.get(
-            "observations_version", 1
-        ) not in {1, 2, 3}:
+        revision = meta.get("observations_version", 1)
+        if meta["schema_version"] not in {1, 2} or revision not in {1, 2, 3, 4}:
             raise ValueError("unsupported AC-CFM schema or observation version")
         if any(
             meta["columns_1based"].get(name) != columns
@@ -144,6 +225,15 @@ class AcCfmAdapter:
         elif plan is None:
             flags.append("unavailable_frozen_plan")
         data = loadmat(folder / "numeric.mat")
+        if plan is not None and revision >= 3:
+            pre = _frozen_pre(folder.parent / "plan.mat", meta["plan"]["sha256"])
+            if pre["baseMVA"] != meta["base_mva"] or any(
+                not np.array_equal(np.atleast_2d(pre[key]), data[f"pre_{key}"])
+                for key in MATRIX_NAMES
+            ):
+                raise ValueError(
+                    "AC-CFM exchange pre-state differs from the frozen plan"
+                )
         journal = [
             json.loads(line)
             for line in (folder / "events.jsonl")
@@ -223,13 +313,19 @@ class AcCfmAdapter:
         all_rows = {name: list(range(len(pre[name]))) for name in MATRIX_NAMES}
         frames = [state.snapshot(0, pre, all_rows, stage="pre_operating_point")]
         events = []
+        mapped_actions = _effective_actions(
+            journal, revision, complete=meta["result_available"]
+        )
         for row in journal:
             seq = row["sequence"]
             mappings = {
                 name: row_ids(row[f"{name}_rows"], len(pre[name]))
                 for name in MATRIX_NAMES
             }
-            events.extend(state.actions(meta["initial"], row, episode_id, fault))
+            if row["stage"] not in {"action", "action_applied"}:
+                events.extend(state.actions(meta["initial"], row, episode_id, fault))
+            for action in mapped_actions.get(seq, ()):
+                events.extend(state.actions(meta["initial"], action, episode_id, fault))
             matrices = {name: items[seq - 1] for name, items in matrix_sets.items()}
             converged = None
             if row["stage"] in PF_RETURNS:
@@ -293,6 +389,19 @@ class AcCfmAdapter:
                 )
             }
         )
+        coverage = (
+            EventLedgerCoverage(start=0, end=len(journal))
+            if (
+                plan is not None
+                and available
+                and journal
+                and not unknown
+                and "missing_after_initial" not in flags
+                and "incomplete_simulation" not in flags
+                and "ledger_requires_review" not in flags
+            )
+            else None
+        )
         sample = Sample(
             id=episode_id,
             case=case,
@@ -306,6 +415,7 @@ class AcCfmAdapter:
                 results=outcomes,
                 time_axis="journal_step",
                 terminal=terminal,
+                event_coverage=coverage,
             ),
             simulation=SimulationProvenance(
                 simulator="AC-CFM",
@@ -321,6 +431,7 @@ class AcCfmAdapter:
                 terminal_available=available,
                 configuration=config,
                 summary=summary,
+                terminal_audit=meta.get("terminal_audit") or None,
                 quality_flags=tuple(sorted(set(flags))),
             ),
             groups={

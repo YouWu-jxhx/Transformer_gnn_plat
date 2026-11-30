@@ -16,7 +16,15 @@ def pf_fingerprint(case, condition):
     for name in groups:
         equipment[name] = [
             {
-                **item.model_dump(mode="json", exclude={"origin", "in_service"}),
+                **item.model_dump(
+                    mode="json",
+                    exclude={"origin", "in_service", "angle_min_rad", "angle_max_rad"},
+                ),
+                **{
+                    key: value
+                    for key in ("angle_min_rad", "angle_max_rad")
+                    if (value := getattr(item, key, None)) is not None
+                },
                 "state": device_state(item, condition.states).model_dump(),
             }
             for item in sorted(getattr(case, name), key=lambda d: d.id)
