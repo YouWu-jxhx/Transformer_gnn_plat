@@ -16,6 +16,31 @@ from gridml.task_inputs import PF_STAGES, event_quality, fault_input_frame
 from gridml.tasks import labels_for
 
 
+def cascade_counts(sample, config):
+    row = Counter()
+    risk = BranchExposure(sample)
+    for start in window_starts(sample, config):
+        target = labels_for(
+            sample,
+            "cascade",
+            history=config.history,
+            horizon=config.horizon,
+            window_start=start,
+            partial=config.partial_targets,
+            risk=risk,
+        )["events"]
+        positive = int(target.values[target.mask].sum())
+        valid = int(target.mask.sum())
+        row.update(
+            positive=positive,
+            negative=valid - positive,
+            unknown=target.values.numel() - valid,
+            windows=1,
+            windows_with_labels=int(valid > 0),
+        )
+    return row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--archive", type=Path, required=True)
@@ -145,27 +170,7 @@ def main():
     labels = Counter()
     by_episode = {}
     for sample in eligible:
-        row = Counter()
-        risk = BranchExposure(sample)
-        for start in window_starts(sample, config):
-            target = labels_for(
-                sample,
-                "cascade",
-                history=config.history,
-                horizon=config.horizon,
-                window_start=start,
-                partial=config.partial_targets,
-                risk=risk,
-            )["events"]
-            positive = int(target.values[target.mask].sum())
-            valid = int(target.mask.sum())
-            row.update(
-                positive=positive,
-                negative=valid - positive,
-                unknown=target.values.numel() - valid,
-                windows=1,
-                windows_with_labels=int(valid > 0),
-            )
+        row = cascade_counts(sample, config)
         by_episode[sample.id] = dict(row)
         labels.update(row)
     report.update(

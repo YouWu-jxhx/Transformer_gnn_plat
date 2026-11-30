@@ -20,6 +20,7 @@ from .task_inputs import (
     event_quality,
     fault_input_view,
     fixed_pf_modes,
+    has_controlled_protocol,
     power_flow_view,
 )
 
@@ -407,6 +408,8 @@ def labels_for(
                 )
             targets["generation"] = make_target(rows, 2)
         return targets
+    if name in {"cascade", "fault_prediction"} and has_controlled_protocol(sample):
+        raise ValueError("controlled trials require a separate consequence protocol")
     quality = event_quality(sample) if name in {"cascade", "fault_prediction"} else ()
     if quality and not allow_unverified_events:
         raise ValueError("unverified event labels: " + ", ".join(quality))

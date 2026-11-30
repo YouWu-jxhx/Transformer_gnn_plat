@@ -321,14 +321,26 @@ class LabelProtocol(Record):
     fault_context: Literal["pre_contingency", "post_contingency"] | None = None
     time_axis: Literal["seconds", "journal_step"] | None = None
     window: float | None = Field(default=None, gt=0)
+    terminal_rule: Literal["cascade_absorption"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
 
     @model_validator(mode="after")
     def check_window(self) -> Self:
         if self.denominator_scope == "uniform" and self.denominator is None:
             raise ValueError("uniform exposure needs a positive denominator")
-        if (self.time_axis is None) != (self.window is None):
+        if self.terminal_rule:
+            if self.time_axis != "journal_step" or self.window is not None:
+                raise ValueError(
+                    "cascade absorption requires a journal axis without a fixed window"
+                )
+        elif (self.time_axis is None) != (self.window is None):
             raise ValueError("label window and time axis must be provided together")
-        if self.time_axis == "journal_step" and not self.window.is_integer():
+        if (
+            self.time_axis == "journal_step"
+            and self.window is not None
+            and not self.window.is_integer()
+        ):
             raise ValueError("precomputed journal-step window must be integral")
         return self
 
