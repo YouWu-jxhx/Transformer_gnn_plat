@@ -11,8 +11,9 @@ from gridml.physics import ac_quantities, compare_solver, validate_ac
 def test_reference_and_faulty_voltage():
     sample = two_bus(1, Random(7))
     checks = validate_ac(sample.case, sample.condition, sample.snapshot)
-    assert all(check.passed is True for check in checks)
-    assert max(check.maximum_error for check in checks) < 1e-10
+    assessed = [check for check in checks if check.applicable]
+    assert all(check.passed is True for check in assessed)
+    assert max(check.maximum_error for check in assessed) < 1e-10
     bad = sample.snapshot.buses["load:40"].model_copy(update={"vm_pu": 0.8})
     altered = sample.snapshot.model_copy(
         update={"buses": {**sample.snapshot.buses, "load:40": bad}}

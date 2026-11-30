@@ -186,7 +186,13 @@ def main():
                 args.workspace, version, config, run_id="cascade-archive"
             )
         except ValueError as error:
-            if "partition has no eligible windows" not in str(error):
+            if not any(
+                reason in str(error)
+                for reason in (
+                    "partition has no eligible windows",
+                    "insufficient verified event support",
+                )
+            ):
                 raise
             report["cascade_partition_error"] = str(error)
         else:

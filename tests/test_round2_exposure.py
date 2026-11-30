@@ -2,13 +2,27 @@ from random import Random
 
 import pytest
 
-from gridml.domain import EventRecord, GridSnapshot, SwitchState, Trajectory
+from gridml.domain import (
+    EventLedgerCoverage,
+    EventRecord,
+    GridSnapshot,
+    SwitchState,
+    Trajectory,
+)
 from gridml.fixtures import two_bus
 from gridml.tasks import labels_for
 
 
 def make_case(
-    times, *, axis="seconds", missing=None, offline=None, trip=None, null_scope=False
+    times,
+    *,
+    axis="seconds",
+    missing=None,
+    offline=None,
+    trip=None,
+    null_scope=False,
+    gap=2,
+    attested=True,
 ):
     sample = two_bus(1, Random(1))
     edge = sample.case.branches[0]
@@ -41,7 +55,19 @@ def make_case(
         update={
             "condition": sample.condition.model_copy(update={"time_s": times[0]}),
             "trajectory": Trajectory(
-                id="test-episode", frames=tuple(frames), events=events, time_axis=axis
+                id="test-episode",
+                frames=tuple(frames),
+                events=events,
+                time_axis=axis,
+                event_coverage=(
+                    EventLedgerCoverage(
+                        start=times[0],
+                        end=times[-1],
+                        max_observation_gap_s=gap if axis == "seconds" else None,
+                    )
+                    if attested and len(times) > 1
+                    else None
+                ),
             ),
             "snapshot": None,
         }

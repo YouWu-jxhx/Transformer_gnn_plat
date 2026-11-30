@@ -145,10 +145,10 @@ class TemporalGraphModel(nn.Module):
     """Spatial encoding per frame and a GRU over aligned physical branches."""
 
     def __init__(
-        self, node_dim, edge_dim, hidden, horizon, *, spatial_kind="graphsage"
+        self, node_dim, edge_dim, hidden, horizon, *, spatial_kind="graphsage", heads=4
     ):
         super().__init__()
-        self.spatial = SpatialEncoder(node_dim, edge_dim, hidden, spatial_kind)
+        self.spatial = SpatialEncoder(node_dim, edge_dim, hidden, spatial_kind, heads)
         self.edge_embedding = nn.Linear(hidden * 2 + edge_dim + 1, hidden)
         self.temporal = nn.GRUCell(hidden, hidden)
         self.decoder = EntityDecoder(hidden, hidden, horizon)
@@ -236,9 +236,12 @@ class EventTemporalModel(TemporalGraphModel):
         *,
         extended=True,
         spatial_kind="graphsage",
+        heads=4,
         device_features=False,
     ):
-        super().__init__(node_dim, edge_dim, hidden, horizon, spatial_kind=spatial_kind)
+        super().__init__(
+            node_dim, edge_dim, hidden, horizon, spatial_kind=spatial_kind, heads=heads
+        )
         self.event_encoder = EventEncoder(
             hidden, extended=extended, device_features=device_features
         )

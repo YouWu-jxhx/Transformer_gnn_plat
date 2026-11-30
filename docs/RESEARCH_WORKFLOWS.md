@@ -44,3 +44,11 @@ $labels = .\scripts\power-ml.ps1 -m gridml research-labels --workspace $study --
 `temporal_spatial` 可比较 GraphSAGE 和 GINE。按需为各物理特征设置 `feature_coverage`，例如 `{generator_output: 0.8, load_demand: 0.9, device_state: 0.9}`。时间窗覆盖率在训练和推理使用同一规则；测试时可以区分因为质量淘汰的样本。拓扑策略 `topology` 按在运多重图，`installed_structure` 按含停运线路的设备网架。拓扑结构签名对重编号不变，保留并联线路；签名相同的结构保守留在同组。设备映射和电气条件仍单独记录。
 
 Probe 使用训练样本拟合和标准化，验证集使用 Brier 或 RMSE 选择宽度，仅所选候选产生测试分数。权重、验证激活、训练/测试激活和 CKA 分开存储。设备或时间对齐失败会拒绝 Probe/Paired Intervention。报告支持可解码性和已声明的激活替换效应，实际电网因果规律需另外验证。
+
+### 审计后的研究准入
+
+- 级联研究配置要求训练、验证和测试各自至少有两个正例物理场景及两个负例物理场景。由 `min_event_class_groups` 配置，在划分、窗口过滤和遮蔽之后核对。日志窗口和重复导出共享场景，统计用独立物理来源组。已有单工况试跑继续可用于检查归档和覆盖。
+- 可在同一时序配置下使用 `compare --models event_temporal:graphsage event_temporal:transformer --seeds 11 23 37`。两模型共享历史窗、线路额定值和事件输入。空间编码不同，二者时间模块均为 GRU。`temporal_branch_ratings` 传入标幺额定值与已知掩码。
+- 外部负例需要 `trajectory.event_coverage`，包括起止坐标、可选支路范围和秒级轨迹的 `max_observation_gap_s`。例如 `{"start": 0, "end": 2, "max_observation_gap_s": 0.25}` 声明完整事件账本及观测间隔上限，端点状态仍要通过风险检查。已核对完整来源的 AC-CFM 观测自动生成日志坐标覆盖。
+- AC-CFM 的确定性物理试验以工况、故障及实际模型与求解规则去重。路径、图命名种子和快照策略可追踪。相同物理输入却有不同证据时中止聚合。同一工况混用不同物理规则须另立协议。
+- `configs/criticality-research.yaml` 使用配对标签保存的干预前状态、初始动作和干预坐标。固定同一基线和干预偏移制作一组排序样本。按物理工况留出。原生 AC-CFM 当前导出初始事故和自然级联，受控事故后干预数据仍需由执行干预的仿真器提供。

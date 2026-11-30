@@ -50,7 +50,12 @@ def test_all_workflows(tmp_path):
             assert value["entity_id"] in {device.id for device in ids}
         if row["task"] == "power_flow":
             physics = read(directory / "physics.json")
-            assert all(c["passed"] for row in physics for c in row["reference"])
+            assert all(
+                c["passed"] is True
+                for row in physics
+                for c in row["reference"]
+                if c["applicable"]
+            )
             assert any(
                 c["passed"] is False for row in physics for c in row["prediction"]
             )

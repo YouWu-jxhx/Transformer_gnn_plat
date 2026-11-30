@@ -86,7 +86,15 @@ def test_unknown_deenergization_is_not_a_fault_negative():
     )
     modified = sample.model_copy(
         update={
-            "trajectory": Trajectory(id="censored", frames=tuple(frames)),
+            "trajectory": Trajectory(
+                id="censored",
+                frames=tuple(frames),
+                event_coverage={
+                    "start": frames[0].time_s,
+                    "end": frames[-1].time_s,
+                    "max_observation_gap_s": 1.3,
+                },
+            ),
             "labels": {},
         }
     )

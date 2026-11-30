@@ -128,6 +128,7 @@ def _journal(sample):
                     for event in trajectory.events
                 ),
                 time_axis="journal_step",
+                event_coverage={"start": 0, "end": len(trajectory.frames) - 1},
             ),
             "labels": {},
         }

@@ -4,6 +4,7 @@ import pytest
 import torch
 
 from gridml.domain import (
+    EventLedgerCoverage,
     EventRecord,
     InitialFault,
     Measurement,
@@ -177,12 +178,16 @@ def _trial(key, seed, *, trip=False, censored=False, loss=0.1, intervention=Fals
     return base.model_copy(
         update={
             "id": key,
+            "condition": base.condition.model_copy(update={"time_s": 0}),
             "trajectory": Trajectory(
                 id=key,
                 frames=(frame, after, end),
                 events=events,
                 results={"ls_total": loss},
                 terminal=end,
+                event_coverage=EventLedgerCoverage(
+                    start=0, end=2, max_observation_gap_s=1
+                ),
             ),
             "simulation": SimulationProvenance(
                 simulator="mock",

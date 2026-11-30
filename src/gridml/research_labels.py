@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import Field
 
 from .domain import (
+    CriticalityContext,
     CriticalityEvidence,
     ExposureEstimate,
     LabelProtocol,
@@ -106,11 +107,46 @@ def _labeled(base, task, identifier, labels, protocol, **evidence):
     return Sample.model_validate(data)
 
 
+def _simulation_rules(simulation):
+    if simulation.simulator != "AC-CFM":
+        return simulation.configuration
+    configuration = simulation.configuration
+    settings = configuration.get("settings", {})
+    environment = configuration.get("environment", {})
+    return {
+        "operating_point": configuration.get("config", {}).get("operating_point"),
+        "protection_model": settings.get("protection_model", "upstream"),
+        "settings": {
+            key: value
+            for key, value in settings.items()
+            if key not in {"verbose", "record_states", "protection_model"}
+        },
+        "solver": {
+            key: value
+            for key, value in environment.items()
+            if key
+            in {
+                "upstream_commit",
+                "matlab",
+                "matpower",
+                "solver",
+                "pf_core",
+                "matpower_entry_hashes",
+            }
+        },
+    }
+
+
+def _trial_seed(simulation):
+    return None if simulation.simulator == "AC-CFM" else simulation.seed
+
+
 def aggregate_susceptibility(samples, protocol: ExposureProtocol):
     """Return a canonical labeled dataset and counts of excluded trial records."""
     groups = defaultdict(list)
     exclusions = defaultdict(int)
     seen_episodes, seen_design = {}, {}
+    protocol_by_condition = {}
     for sample in sorted(samples, key=lambda row: row.id):
         interval = _horizon(sample, protocol.axis, protocol.window)
         if interval is None or sample.initial_fault is None:
@@ -118,12 +154,22 @@ def aggregate_susceptibility(samples, protocol: ExposureProtocol):
             continue
         identity = pf_fingerprint(sample.case, sample.condition)
         sim, trajectory = sample.simulation, sample.trajectory
-        design = (
-            identity,
+        physical_protocol = (
             sim.simulator,
             sim.case_sha256,
-            json.dumps(sim.configuration, sort_keys=True),
-            sim.seed,
+            json.dumps(_simulation_rules(sim), sort_keys=True),
+        )
+        if (
+            protocol_by_condition.setdefault(identity, physical_protocol)
+            != physical_protocol
+        ):
+            raise ValueError(
+                "susceptibility trials at one condition use different physical rules"
+            )
+        design = (
+            identity,
+            physical_protocol,
+            _trial_seed(sim),
             tuple(sorted(sample.initial_fault.device_ids)),
         )
         previous = seen_design.get(design) or seen_episodes.get(trajectory.id)
@@ -136,7 +182,10 @@ def aggregate_susceptibility(samples, protocol: ExposureProtocol):
                     for e in row.trajectory.events
                     if start <= e.time_s <= end
                 ]
-                return frames, events
+                return [
+                    frame.model_dump(mode="json", exclude={"graph_parent"})
+                    for frame in frames
+                ], events
 
             if observed_window(*previous) != observed_window(sample, interval):
                 raise ValueError(
@@ -262,6 +311,7 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
     if len(by_id) != len(samples):
         raise ValueError("criticality samples must have unique IDs")
     groups = defaultdict(dict)
+    contexts = {}
     for pair in pairs:
         base, alternative = by_id.get(pair.baseline_id), by_id.get(pair.intervention_id)
         if not base or not alternative or base.id == alternative.id:
@@ -292,11 +342,11 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             )
         sims = [row.simulation for row in (base, alternative)]
         a, b = sims
-        if (a.simulator, a.seed, a.case_sha256, a.configuration) != (
+        if (a.simulator, _trial_seed(a), a.case_sha256, _simulation_rules(a)) != (
             b.simulator,
-            b.seed,
+            _trial_seed(b),
             b.case_sha256,
-            b.configuration,
+            _simulation_rules(b),
         ):
             raise ValueError("criticality pair trial protocol or seed differs")
         if not pair.intervention_offset < protocol.horizon or pair.branch_id in initial:
@@ -372,7 +422,20 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             for x in outcomes
         ):
             raise ValueError("missing or invalid terminal consequence")
-        ratings = groups[(condition, base.id)]
+        key = (condition, base.id, pair.intervention_offset)
+        ratings = groups[key]
+        cutoff = coordinate_end(
+            intervals[0][0], pair.intervention_offset, protocol.axis
+        )
+        before = next(
+            frame for frame in reversed(intervals[0][2]) if frame.time_s < cutoff
+        )
+        contexts[key] = CriticalityContext(
+            frame=before,
+            axis=protocol.axis,
+            intervention_offset=pair.intervention_offset,
+            initial_devices=initial,
+        )
         if pair.branch_id in ratings:
             raise ValueError(
                 "duplicate criticality branch in the same matched baseline"
@@ -390,7 +453,7 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             outage_confirmed_at=confirmed_at,
         )
     result = []
-    for (condition, base_id), evidence in sorted(groups.items()):
+    for (condition, base_id, offset), evidence in sorted(groups.items()):
         label = LabelProtocol(
             source="gridml:paired-intervention",
             protocol=protocol.id,
@@ -402,13 +465,14 @@ def paired_criticality(samples, pairs, protocol: ConsequenceProtocol):
             _labeled(
                 by_id[base_id],
                 "criticality",
-                f"criticality:{protocol.id}:{base_id}",
+                f"criticality:{protocol.id}:{base_id}:{offset:.17g}",
                 {
                     key: row.intervention_outcome - row.baseline_outcome
                     for key, row in evidence.items()
                 },
                 label,
                 criticality_pairs=evidence,
+                criticality_context=contexts[(condition, base_id, offset)],
             )
         )
     return tuple(result)

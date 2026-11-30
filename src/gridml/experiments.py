@@ -180,10 +180,10 @@ def run(
     provenance = environment()
     target_contract = {
         "power_flow": PF_TARGET_CONTRACT,
-        "cascade": "direct_branch_trip_exposure_v3",
+        "cascade": "direct_branch_trip_exposure_v4",
         "fault_prediction": FAULT_TARGET_CONTRACT,
-        "susceptibility": "verified_branch_exposure_v4",
-        "criticality": "verified_history_intervention_v2",
+        "susceptibility": "verified_branch_exposure_v5",
+        "criticality": "verified_history_intervention_v3",
     }.get(config.task)
     context = {
         **({"target_contract": target_contract} if target_contract else {}),
@@ -321,16 +321,26 @@ def compare_runs(
         or len(set(models)) != len(models)
     ):
         raise ValueError("comparison requires unique models and seeds")
-    variants = [
-        ExperimentConfig.model_validate(
-            {**config.model_dump(), "model": model, "seed": seed}
+    variants = []
+    for label in models:
+        model, separator, spatial = label.partition(":")
+        if separator and model not in {"temporal", "event_temporal"}:
+            raise ValueError(
+                "only a temporal model accepts a spatial encoder in compare"
+            )
+        options = {"temporal_spatial": spatial} if separator else {}
+        variants.extend(
+            (
+                label,
+                ExperimentConfig.model_validate(
+                    {**config.model_dump(), "model": model, "seed": seed, **options}
+                ),
+            )
+            for seed in seeds
         )
-        for model in models
-        for seed in seeds
-    ]
     raw_results = []
     shared_split = None
-    for variant in variants:
+    for label, variant in variants:
         _, result = run(workspace, version, variant, selection_only=True)
         if shared_split is not None and result["split"] != shared_split:
             raise ValueError("model comparison requires identical partitions")
@@ -338,7 +348,7 @@ def compare_runs(
         raw_results.append(
             {
                 "run_id": result["run_id"],
-                "model": variant.model,
+                "model": label,
                 "seed": variant.seed,
                 "validation_loss": result["validation_loss"],
                 "metrics": result["validation_metrics"],
@@ -384,8 +394,8 @@ def compare_runs(
     write_json(directory / "comparison.json", report)
     selected_config = next(
         cfg
-        for cfg in variants
-        if (cfg.model, cfg.seed) == (winner["model"], winner["seed"])
+        for label, cfg in variants
+        if (label, cfg.seed) == (winner["model"], winner["seed"])
     )
     _, final = run(
         workspace, version, selected_config, run_id=winner["run_id"], resume=True

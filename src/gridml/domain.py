@@ -47,11 +47,19 @@ class Branch(Device):
     tap: float = Field(default=1.0, gt=0)
     shift_rad: float = 0.0
     kind: Literal["line", "transformer"] = "line"
+    angle_min_rad: float | None = None
+    angle_max_rad: float | None = None
 
     @model_validator(mode="after")
     def check_branch(self) -> Self:
         if self.from_bus == self.to_bus or (self.r_pu == 0 and self.x_pu == 0):
             raise ValueError("a branch needs distinct terminals and nonzero impedance")
+        if (
+            self.angle_min_rad is not None
+            and self.angle_max_rad is not None
+            and self.angle_min_rad > self.angle_max_rad
+        ):
+            raise ValueError("branch angle limits are reversed")
         return self
 
 
@@ -239,7 +247,25 @@ class SimulationProvenance(Record):
     terminal_available: bool
     configuration: dict[str, JsonValue] = Field(default_factory=dict)
     summary: dict[str, JsonValue] = Field(default_factory=dict)
+    terminal_audit: dict[str, JsonValue] | None = None
     quality_flags: tuple[str, ...] = ()
+
+
+class EventLedgerCoverage(Record):
+    """Observed interval and device scope of a complete trip and reclosure ledger."""
+
+    start: float
+    end: float
+    max_observation_gap_s: float | None = Field(default=None, gt=0)
+    branches: tuple[NonEmptyStr, ...] | None = None
+
+    @model_validator(mode="after")
+    def check_scope(self) -> Self:
+        if self.start >= self.end:
+            raise ValueError("event ledger interval must have positive span")
+        if self.branches is not None and len(self.branches) != len(set(self.branches)):
+            raise ValueError("duplicate branch in event ledger scope")
+        return self
 
 
 class Trajectory(Record):
@@ -249,6 +275,7 @@ class Trajectory(Record):
     results: dict[str, float] = Field(default_factory=dict)
     time_axis: Literal["seconds", "journal_step"] = "seconds"
     terminal: GridSnapshot | None = None
+    event_coverage: EventLedgerCoverage | None = None
 
     @model_validator(mode="after")
     def check_order(self) -> Self:
@@ -271,6 +298,16 @@ class Trajectory(Record):
             raise ValueError("events must be ordered and have unique IDs")
         if any(not times[0] <= event.time_s <= times[-1] for event in self.events):
             raise ValueError("event outside its trajectory")
+        if self.event_coverage:
+            coverage = self.event_coverage
+            if not times[0] <= coverage.start < coverage.end <= times[-1]:
+                raise ValueError("event ledger coverage lies outside the trajectory")
+            if self.time_axis == "journal_step" and (
+                coverage.start != int(coverage.start)
+                or coverage.end != int(coverage.end)
+                or coverage.max_observation_gap_s is not None
+            ):
+                raise ValueError("journal event coverage uses whole steps")
         return self
 
 
@@ -325,6 +362,13 @@ class CriticalityEvidence(Record):
     outage_confirmed_at: float | None = Field(default=None, ge=0)
 
 
+class CriticalityContext(Record):
+    frame: GridSnapshot
+    axis: Literal["seconds", "journal_step"]
+    intervention_offset: float = Field(ge=0)
+    initial_devices: tuple[NonEmptyStr, ...]
+
+
 class PowerFlowProvenance(Record):
     sample_id: NonEmptyStr
     episode_id: NonEmptyStr
@@ -355,6 +399,7 @@ class Sample(Record):
     label_protocols: dict[str, LabelProtocol] = Field(default_factory=dict)
     exposure_estimates: dict[str, ExposureEstimate] = Field(default_factory=dict)
     criticality_pairs: dict[str, CriticalityEvidence] = Field(default_factory=dict)
+    criticality_context: CriticalityContext | None = None
     power_flow_input: float | None = None
     power_flow_origin: PowerFlowProvenance | None = None
 
@@ -394,6 +439,18 @@ class Sample(Record):
             ((m.device_id for m in self.measurements.records), devices),
         ]
         frames = (self.snapshot,) if self.snapshot else ()
+        if self.criticality_context:
+            context = self.criticality_context
+            frames += (context.frame,)
+            references.append((context.initial_devices, devices))
+            if any(
+                row.intervention_offset != context.intervention_offset
+                or row.initial_disturbance != context.initial_devices
+                for row in self.criticality_pairs.values()
+            ):
+                raise ValueError(
+                    "criticality context disagrees with the intervention evidence"
+                )
         if self.initial_fault:
             fault_ids = self.initial_fault.device_ids
             if len(fault_ids) != len(set(fault_ids)):
@@ -404,6 +461,9 @@ class Sample(Record):
                 frames += (self.trajectory.terminal,)
             frames += self.trajectory.frames
             references.append(((e.device_id for e in self.trajectory.events), devices))
+            cover = self.trajectory.event_coverage
+            if cover and cover.branches is not None:
+                references.append((cover.branches, branches))
         for frame in frames:
             references.extend(
                 [

@@ -9,6 +9,14 @@ POWER_ATOL = 1e-4  # MW or Mvar, consistent with the existing AC balance check
 CONTROL_ATOL = 1e-6  # p.u. or radians, consistent with existing voltage checks
 
 
+def fixed_pf_modes(case, result, states):
+    return all(
+        row.effective_kind in {None, bus.kind}
+        for bus in case.buses
+        if device_state(bus, states).in_service and (row := result.buses.get(bus.id))
+    )
+
+
 def online_generators(case, states):
     by_bus = defaultdict(list)
     for gen in case.generators:

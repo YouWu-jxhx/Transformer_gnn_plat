@@ -7,6 +7,7 @@ from typing import Protocol
 
 from .domain import GridCase, GridSnapshot, OperatingCondition, device_state
 from .operating import resolve_operating
+from .pf_conditions import fixed_generator_channels, online_generators
 
 
 @dataclass(frozen=True)
@@ -176,6 +177,8 @@ def validate_ac(
         return (Check("ac_inputs", 1, 0, False, 1, str(error)),)
     angle_errors, voltage_errors, voltage_setpoint_errors = [], [], []
     p_errors, q_errors, flow_errors, overloads, loading_errors = [], [], [], [], []
+    set_p_errors, set_q_errors, angle_limits = [], [], []
+    set_p_count = set_q_count = 0
     for bus in case.buses:
         if bus.id not in active:
             continue
@@ -192,6 +195,15 @@ def validate_ac(
             else (setpoint.q_mvar if setpoint else None)
         )
         calculated = quantities.injection_mva[bus.id]
+        mode = actual.effective_kind or bus.kind
+        if mode in {"PV", "PQ"}:
+            set_p_count += 1
+            if setpoint.p_mw is not None:
+                set_p_errors.append(abs(setpoint.p_mw - calculated.real))
+        if mode == "PQ":
+            set_q_count += 1
+            if setpoint.q_mvar is not None:
+                set_q_errors.append(abs(setpoint.q_mvar - calculated.imag))
         voltage_errors.append(
             max(0, bus.vmin_pu - actual.vm_pu, actual.vm_pu - bus.vmax_pu)
         )
@@ -217,6 +229,25 @@ def validate_ac(
     for branch in case.branches:
         flow = snapshot.branches.get(branch.id)
         expected = quantities.terminal_mva.get(branch.id, (0j, 0j))
+        if branch.id in quantities.terminal_mva and (
+            branch.angle_min_rad is not None or branch.angle_max_rad is not None
+        ):
+            delta = math.remainder(
+                snapshot.buses[branch.from_bus].va_rad
+                - snapshot.buses[branch.to_bus].va_rad,
+                2 * math.pi,
+            )
+            angle_limits.append(
+                max(
+                    0,
+                    branch.angle_min_rad - delta
+                    if branch.angle_min_rad is not None
+                    else 0,
+                    delta - branch.angle_max_rad
+                    if branch.angle_max_rad is not None
+                    else 0,
+                )
+            )
         if flow and branch.id in quantities.terminal_mva:
             for terminal, calculated in zip(
                 (flow.from_end, flow.to_end), expected, strict=True
@@ -233,6 +264,23 @@ def validate_ac(
                     abs(flow.loading_fraction - demand / branch.rate_mva)
                 )
     generator_errors = []
+    dispatch_errors = []
+    dispatch_expected = 0
+    bus_modes = {bus.id: bus.kind for bus in case.buses}
+    for bus, generators in online_generators(case, states).items():
+        kind = bus_modes[bus]
+        for index, generator in enumerate(generators):
+            fixed = fixed_generator_channels(kind, index)
+            planned = condition.dispatch.get(generator.id)
+            result = snapshot.generators.get(generator.id)
+            for required, field in zip(fixed, ("p_mw", "q_mvar"), strict=True):
+                target = getattr(planned, field, None)
+                if required and target is not None:
+                    dispatch_expected += 1
+                    value = getattr(result, field, None)
+                    if value is not None:
+                        dispatch_errors.append(abs(value - target))
+
     generator_expected = 0
     for device in case.generators:
         if not device_state(device, states).in_service:
@@ -297,6 +345,24 @@ def validate_ac(
         ),
         covered("active_injection_mw", p_errors, power_tolerance, len(active)),
         covered("reactive_injection_mvar", q_errors, power_tolerance, len(active)),
+        covered(
+            "specified_active_injection_mw", set_p_errors, power_tolerance, set_p_count
+        ),
+        covered(
+            "specified_reactive_injection_mvar",
+            set_q_errors,
+            power_tolerance,
+            set_q_count,
+        ),
+        covered(
+            "fixed_generator_dispatch_mw_mvar",
+            dispatch_errors,
+            power_tolerance,
+            dispatch_expected,
+        ),
+        covered(
+            "branch_angle_limits_rad", angle_limits, angle_tolerance, len(angle_limits)
+        ),
         covered(
             "terminal_flow_mw_mvar",
             flow_errors,

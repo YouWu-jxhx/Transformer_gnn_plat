@@ -19,3 +19,5 @@
 `operating.resolve_operating` 共享设备状态、计划注入和负荷聚合。显式 P/Q 在物理上可指定的母线优先使用。由设备推导时，在线设备任一必要分量未知即遮蔽该分量。物理损失使用当前外生输入，不把参考解注入损失输入。
 
 测试使用独立 MATPOWER 8.1 产生的六母线参考，覆盖 Slack、PV、PQ、独立分岛和孤立母线，以及并联支路、变比、移相、并联导纳、停运支路和停运机组。对应测试检查物理残差、界限违反和 Mask 后的有限反传。生成命令见 [验收报告](RELIABILITY_VERIFICATION.md)。 [MATPOWER 参考手册](https://matpower.org/docs/MATPOWER-manual-8.1.pdf)
+
+外部 MATPOWER 配对与 AC-CFM 阶段配对共用固定运行条件校核。同一 Slack 母线仅首台在役发电机的 PG 用于平衡。报告分别核对电压和输出 P/Q 的方程自洽性，以及指定 PQ/PV 注入和逐机固定出力。支路角差限值有数据时加入运行约束报告。

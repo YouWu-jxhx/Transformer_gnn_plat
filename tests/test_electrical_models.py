@@ -148,6 +148,7 @@ def test_train_resume_and_infer(tmp_path, model, task, fixture):
                         update={
                             "frames": s.trajectory.frames[:2],
                             "events": s.trajectory.events[:1],
+                            "event_coverage": None,
                         }
                     )
                 }
